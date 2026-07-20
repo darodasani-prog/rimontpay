@@ -1,0 +1,6 @@
+{
+  "name": "RimontPay",
+  "description": "A premium, secure all-in-one fintech wallet and billing application with biometric features, seamless transfers, and cashbacks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
