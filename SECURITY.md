@@ -4,15 +4,14 @@ This document outlines the security controls, cryptographic strategies, and sani
 
 ---
 
-## 🔒 1. Device Session Integrity (JWT Controls)
+## 🔒 1. Server-Verified Session Integrity (Supabase Auth JWT Controls)
 
-We have replaced simulated session parameters with a custom, high-fidelity **Stateless JSON Web Token (JWT)** engine signed locally.
+Authentication and token issuance are delegated exclusively to **Supabase Auth** (`GoTrue`), replacing all legacy on-device JWT signing and local OTP verification.
 
 ### Key Controls
-- **HMAC-SHA256 Signature**: Every session token is signed with a robust secret key (`JWT_SECRET`) loaded securely from OS-level environmental configurations. Any token tampering immediately fails the signature check and rejects the session.
-- **Short Lifetime Windowing**: Access tokens are hardcoded to expire in **1 hour**, significantly reducing the vulnerability window of a lost or hijacked credential.
-- **Strict Refresh Token Rotation**: Refresh tokens are long-lived (30 days) but are automatically rotated upon session renewal. Old tokens are discarded, preventing session hijacking through replay vectors.
-- **Clock-Tampering Resiliency**: Claim parsing enforces unix timestamp comparisons (`exp` block). If a user modifies their local device time, the server/local gateway can compare transaction requests against NTP network times.
+- **Server-Issued & Server-Verified Tokens**: Access and refresh tokens are issued, signed, and validated by Supabase Auth on the backend—no `JWT_SECRET` or signing keys exist in the Android APK. All PostgREST requests and RPCs (`update_phone_number_verified()`, ledger operations) validate the bearer JWT server-side.
+- **Short Lifetime Windowing & Refresh Rotation**: Supabase access tokens are short-lived and automatically refreshed via `Auth.alwaysAutoRefresh` using single-use refresh token rotation.
+- **Fail-Closed Sign-Out & Revocation**: Signing out revokes the session on the server and purges encrypted local session storage fail-closed even when offline.
 
 ---
 
@@ -40,10 +39,10 @@ All persistent data (user profiles, wallets, transaction ledgers) are stored ins
 
 ## 🛡️ 4. API Resilience, Abuse, and Brute-Force Safeguards
 
-Our Authentication Service is designed to resist standard automated API abuse vectors.
+Our authentication flow relies on Supabase Auth server-side rate limiting and strict client input validation.
 
 ### Key Controls
-- **Input Sanitization**: Phone numbers are strictly verified to confirm a minimum length of 10 digits before being passed to SMS gateways, preventing carrier abuse and injection attempts.
-- **Sandbox Boundary Isolation**: If Twilio credentials are in a default placeholder state, real API requests are caught at the perimeter. The app gracefully falls back to standard mock generation, saving carrier credits and preventing developer endpoint exposure.
-- **Brute-Force Rate Limiting**: The multi-step OTP UI features standard validation rules. On subsequent failures, the screen locks and resets back to the initial phone entry step.
-- **Sensitive Log Scrubbing**: Our code leverages localized logger targets. Raw user PINs, private keys, and JWT signatures are strictly omitted from log streams, preserving user privacy.
+- **E.164 Phone & OTP Format Validation**: Phone numbers are normalized to E.164 and 6-digit SMS OTP format is checked before invoking Supabase `signInWith(OTP)` / `verifyPhoneOtp`. The app never generates, stores, logs, or verifies OTP codes locally.
+- **Server-Side SMS Delivery & Rate Limiting**: SMS delivery and OTP verification/expiration/rate-limiting are enforced entirely inside Supabase Auth—no Twilio credentials or SMS API secrets are shipped in the client.
+- **Verified Profile Sync via Authenticated RPC**: Upon successful `verifyPhoneOtp`, the app calls `update_phone_number_verified()` with no phone argument; Postgres reads the confirmed phone directly from `auth.users` via `auth.uid()`.
+- **Sensitive Log Scrubbing**: Access tokens, refresh tokens, OTP codes, and raw PII are excluded from logs and `toString()` representations.

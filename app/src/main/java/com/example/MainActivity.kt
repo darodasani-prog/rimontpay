@@ -5,11 +5,13 @@ import androidx.fragment.app.FragmentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
@@ -20,6 +22,7 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.ui.RimontViewModel
 import com.example.ui.screens.*
+import com.example.ui.theme.DarkBackground
 import com.example.ui.theme.RimontPayTheme
 
 class MainActivity : FragmentActivity() {
@@ -33,16 +36,17 @@ class MainActivity : FragmentActivity() {
         enableEdgeToEdge()
 
         setContent {
-            val userProfile by viewModel.userProfile.collectAsState()
             val isDarkThemePref by viewModel.isDarkTheme.collectAsState()
+            val isSessionRestoring by viewModel.isSessionRestoring.collectAsState()
             
             // Allow system preferences or dynamic preference selection
             RimontPayTheme(darkTheme = isDarkThemePref) {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    if (userProfile != null) {
+                    if (isSessionRestoring) {
+                        SplashScreen(modifier = Modifier.padding(innerPadding))
+                    } else {
                         RimontPayApp(
                             viewModel = viewModel,
-                            hasCompletedOnboarding = userProfile?.hasCompletedOnboarding ?: false,
                             modifier = Modifier.padding(innerPadding)
                         )
                     }
@@ -52,23 +56,56 @@ class MainActivity : FragmentActivity() {
     }
 }
 
+/**
+ * Root navigation host protected by the centralized Supabase Authentication Gatekeeper.
+ *
+ * Enforces Zero-Trust principles:
+ * 1. Sole authority for account access is the active Supabase session (not Room onboarding flags).
+ * 2. Protected routes are guarded and reject unauthorized access.
+ * 3. Legacy financial records (balances, transfers, bills) are locked until account-to-profile binding is verified.
+ * 4. Protected backstack history is cleared on logout or session revocation.
+ */
 @Composable
 fun RimontPayApp(
     viewModel: RimontViewModel,
-    hasCompletedOnboarding: Boolean,
     modifier: Modifier = Modifier
 ) {
     val navController = rememberNavController()
 
-    // Dynamically set start destination based on onboarding database flags
-    val startDestination = if (hasCompletedOnboarding) "home" else "onboarding"
+    val authState by viewModel.authState.collectAsState()
+    val userProfile by viewModel.userProfile.collectAsState()
+    val wallet by viewModel.wallet.collectAsState()
+
+    val currentSession = (authState as? com.example.ui.AuthState.Authenticated)?.supabaseSession
+    val isSupabaseAuthenticated = currentSession != null
+    val isOwnershipVerified = currentSession != null &&
+        currentSession.userId.isNotBlank() &&
+        currentSession.userId != com.example.data.LEGACY_USER_ID &&
+        userProfile?.userId == currentSession.userId &&
+        wallet?.userId == currentSession.userId &&
+        wallet?.isAuthoritative == true
+
+    // Authoritative start destination driven exclusively by Supabase session state
+    val startDestination = if (isSupabaseAuthenticated) "home" else "onboarding"
+
+    // Session revocation & expiration listener: Return user to auth if session is lost
+    LaunchedEffect(isSupabaseAuthenticated) {
+        if (!isSupabaseAuthenticated) {
+            val currentRoute = navController.currentBackStackEntry?.destination?.route
+            if (currentRoute != null && currentRoute != "onboarding" && currentRoute != "auth") {
+                navController.navigate("auth") {
+                    popUpTo(0) { inclusive = true }
+                }
+            }
+        }
+    }
 
     NavHost(
         navController = navController,
         startDestination = startDestination,
         modifier = modifier
     ) {
-        // 1. Onboarding Flow
+        // 1. Onboarding Flow (Public)
         composable("onboarding") {
             OnboardingScreen(
                 onNavigateToAuth = {
@@ -79,7 +116,7 @@ fun RimontPayApp(
             )
         }
 
-        // 2. Authentication Flow
+        // 2. Authentication Flow (Public)
         composable("auth") {
             AuthScreen(
                 viewModel = viewModel,
@@ -91,61 +128,131 @@ fun RimontPayApp(
             )
         }
 
-        // 3. Main Dashboard Home Screen
+        // 3. Main Dashboard Home Screen (Protected Gatekeeper)
         composable("home") {
-            HomeScreen(
-                viewModel = viewModel,
-                onNavigateToBill = { billType ->
-                    navController.navigate("biller/$billType")
-                },
-                onNavigateToTransfer = {
-                    navController.navigate("transfer")
-                },
-                onNavigateToProfile = {
-                    navController.navigate("profile")
+            if (!isSupabaseAuthenticated || currentSession == null) {
+                // Gatekeeper Guard: Redirect unauthorized access attempts to auth immediately
+                LaunchedEffect(Unit) {
+                    navController.navigate("auth") {
+                        popUpTo(0) { inclusive = true }
+                    }
                 }
-            )
+                Box(modifier = Modifier.fillMaxSize().background(DarkBackground))
+            } else if (!isOwnershipVerified) {
+                // Gatekeeper Guard: Deny access to legacy financial records until profile/wallet binding is verified
+                AccountSetupRestrictedScreen(
+                    session = currentSession,
+                    onLogout = {
+                        viewModel.logout()
+                        navController.navigate("auth") {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    }
+                )
+            } else {
+                HomeScreen(
+                    viewModel = viewModel,
+                    onNavigateToBill = { billType ->
+                        navController.navigate("biller/$billType")
+                    },
+                    onNavigateToTransfer = {
+                        navController.navigate("transfer")
+                    },
+                    onNavigateToProfile = {
+                        navController.navigate("profile")
+                    },
+                    onNavigateToNotifications = {
+                        navController.navigate("notifications")
+                    }
+                )
+            }
         }
 
-        // 4. Unified Bills & Billing Payments (Airtime/Data/Electricity/Cable)
+        // 4. Unified Bills & Billing Payments (Protected Financial Screen)
         composable(
             route = "biller/{type}",
             arguments = listOf(navArgument("type") { type = NavType.StringType })
         ) { backStackEntry ->
-            val billerType = backStackEntry.arguments?.getString("type") ?: "AIRTIME"
-            BillPaymentScreen(
-                viewModel = viewModel,
-                billerType = billerType,
-                onNavigateBack = {
-                    navController.popBackStack()
-                }
-            )
-        }
-
-        // 5. Secure Transfer Screen
-        composable("transfer") {
-            TransferScreen(
-                viewModel = viewModel,
-                onNavigateBack = {
-                    navController.popBackStack()
-                }
-            )
-        }
-
-        // 6. User Profile Settings and chatbot Helpdesk
-        composable("profile") {
-            ProfileScreen(
-                viewModel = viewModel,
-                onNavigateBack = {
-                    navController.popBackStack()
-                },
-                onLogout = {
-                    // Simulates full session logouts back to Auth screen
-                    navController.navigate("auth") {
-                        popUpTo("home") { inclusive = true }
+            if (!isSupabaseAuthenticated || currentSession == null || !isOwnershipVerified) {
+                LaunchedEffect(Unit) {
+                    navController.navigate("home") {
+                        popUpTo("biller/{type}") { inclusive = true }
                     }
                 }
-            )
+                Box(modifier = Modifier.fillMaxSize().background(DarkBackground))
+            } else {
+                val billerType = backStackEntry.arguments?.getString("type") ?: "AIRTIME"
+                BillPaymentScreen(
+                    viewModel = viewModel,
+                    billerType = billerType,
+                    onNavigateBack = {
+                        navController.popBackStack()
+                    }
+                )
+            }
+        }
+
+        // 5. Secure Transfer Screen (Protected Financial Screen)
+        composable("transfer") {
+            if (!isSupabaseAuthenticated || currentSession == null || !isOwnershipVerified) {
+                LaunchedEffect(Unit) {
+                    navController.navigate("home") {
+                        popUpTo("transfer") { inclusive = true }
+                    }
+                }
+                Box(modifier = Modifier.fillMaxSize().background(DarkBackground))
+            } else {
+                TransferScreen(
+                    viewModel = viewModel,
+                    onNavigateBack = {
+                        navController.popBackStack()
+                    }
+                )
+            }
+        }
+
+        // 6. User Profile Settings (Protected Screen)
+        composable("profile") {
+            if (!isSupabaseAuthenticated) {
+                LaunchedEffect(Unit) {
+                    navController.navigate("auth") {
+                        popUpTo(0) { inclusive = true }
+                    }
+                }
+                Box(modifier = Modifier.fillMaxSize().background(DarkBackground))
+            } else {
+                ProfileScreen(
+                    viewModel = viewModel,
+                    onNavigateBack = {
+                        navController.popBackStack()
+                    },
+                    onLogout = {
+                        viewModel.logout()
+                        navController.navigate("auth") {
+                            popUpTo(0) { inclusive = true }
+                        }
+                    }
+                )
+            }
+        }
+
+        // 7. Notification Center & Alerts (Protected Screen)
+        composable("notifications") {
+            if (!isSupabaseAuthenticated) {
+                LaunchedEffect(Unit) {
+                    navController.navigate("auth") {
+                        popUpTo(0) { inclusive = true }
+                    }
+                }
+                Box(modifier = Modifier.fillMaxSize().background(DarkBackground))
+            } else {
+                NotificationsScreen(
+                    viewModel = viewModel,
+                    onNavigateBack = {
+                        navController.popBackStack()
+                    }
+                )
+            }
         }
     }
 }

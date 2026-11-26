@@ -37,9 +37,14 @@ import com.example.R
 import androidx.compose.foundation.Image
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.ui.text.input.VisualTransformation
+import com.example.data.repository.SupabaseAuthErrorCode
+import com.example.data.repository.SupabaseAuthRepository
 import com.example.ui.RimontViewModel
 import com.example.ui.AuthState
-import com.example.security.AuthSession
 import com.example.ui.theme.*
 import kotlinx.coroutines.launch
 
@@ -117,12 +122,12 @@ fun OnboardingScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Image(
-                    painter = painterResource(id = R.drawable.img_rimont_logo_modern_1784318973792),
+                    painter = painterResource(id = R.drawable.img_rimont_startup_logo_1789393396870),
                     contentDescription = "Rimont Logo",
                     modifier = Modifier
-                        .size(42.dp)
+                        .size(44.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .border(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f), RoundedCornerShape(12.dp)),
+                        .border(1.5.dp, NeonEmerald.copy(alpha = 0.5f), RoundedCornerShape(12.dp)),
                     contentScale = ContentScale.Crop
                 )
                 Spacer(modifier = Modifier.width(12.dp))
@@ -268,7 +273,13 @@ data class OnboardingPageData(
 )
 
 
-@OptIn(ExperimentalAnimationApi::class)
+enum class AuthMethod {
+    EMAIL_PASSWORD,
+    EMAIL_OTP,
+    PHONE_OTP
+}
+
+@OptIn(ExperimentalAnimationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun AuthScreen(
     viewModel: RimontViewModel,
@@ -277,14 +288,16 @@ fun AuthScreen(
 ) {
     val authState by viewModel.authState.collectAsState()
 
+    var authMethod by remember { mutableStateOf(AuthMethod.EMAIL_PASSWORD) }
+    var isSignUpMode by remember { mutableStateOf(false) }
+
     var phoneNumber by remember { mutableStateOf("") }
     var otpCode by remember { mutableStateOf("") }
     var fullName by remember { mutableStateOf("") }
     var emailAddress by remember { mutableStateOf("") }
+    var emailPassword by remember { mutableStateOf("") }
+    var passwordVisible by remember { mutableStateOf(false) }
     var password by remember { mutableStateOf("") } // Represents 4-Digit Security PIN
-    
-    val scope = rememberCoroutineScope()
-    val context = LocalContext.current
 
     LaunchedEffect(authState) {
         if (authState is AuthState.Authenticated) {
@@ -320,6 +333,7 @@ fun AuthScreen(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .imePadding()
                 .padding(24.dp),
             verticalArrangement = Arrangement.SpaceBetween
         ) {
@@ -333,11 +347,12 @@ fun AuthScreen(
                 if (authState != AuthState.Unauthenticated) {
                     IconButton(
                         onClick = {
+                            otpCode = ""
                             viewModel.clearAuthState()
                         }
                     ) {
                         Icon(
-                            imageVector = Icons.Default.ArrowBack,
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back",
                             tint = MaterialTheme.colorScheme.onBackground
                         )
@@ -350,9 +365,11 @@ fun AuthScreen(
                 targetState = authState,
                 transitionSpec = {
                     slideInHorizontally { width -> width } + fadeIn() togetherWith
-                            slideOutHorizontally { width -> -width } + fadeOut()
+                        slideOutHorizontally { width -> -width } + fadeOut()
                 },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
                 label = "auth_step_transition"
             ) { state ->
                 Column(
@@ -365,129 +382,520 @@ fun AuthScreen(
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(bottom = 24.dp),
+                                    .padding(bottom = 16.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                Image(
-                                    painter = painterResource(id = R.drawable.img_rimont_logo_modern_1784318973792),
-                                    contentDescription = "Rimont Logo",
+                                Box(
                                     modifier = Modifier
-                                        .size(100.dp)
-                                        .clip(RoundedCornerShape(24.dp))
-                                        .border(2.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f), RoundedCornerShape(24.dp)),
-                                    contentScale = ContentScale.Crop
-                                )
-                                Spacer(modifier = Modifier.height(16.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .fillMaxWidth()
+                                        .height(120.dp)
+                                        .clip(RoundedCornerShape(20.dp))
+                                        .border(
+                                            1.dp,
+                                            Brush.horizontalGradient(
+                                                listOf(
+                                                    NeonEmerald.copy(alpha = 0.4f),
+                                                    NeonCyan.copy(alpha = 0.4f)
+                                                )
+                                            ),
+                                            RoundedCornerShape(20.dp)
+                                        )
                                 ) {
+                                    Image(
+                                        painter = painterResource(id = R.drawable.img_login_hero_illustration_1789393417279),
+                                        contentDescription = "RimontPay Startup Tech Illustration",
+                                        modifier = Modifier.fillMaxSize(),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                }
+
+                                Spacer(modifier = Modifier.height(14.dp))
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Image(
+                                        painter = painterResource(id = R.drawable.img_rimont_startup_logo_1789393396870),
+                                        contentDescription = "RimontPay Startup Logo",
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .clip(RoundedCornerShape(14.dp))
+                                            .border(
+                                                1.5.dp,
+                                                NeonEmerald.copy(alpha = 0.5f),
+                                                RoundedCornerShape(14.dp)
+                                            ),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Row {
+                                        Text(
+                                            text = "Rimont",
+                                            style = MaterialTheme.typography.headlineMedium,
+                                            fontWeight = FontWeight.Black,
+                                            color = MaterialTheme.colorScheme.onBackground
+                                        )
+                                        Text(
+                                            text = "Pay",
+                                            style = MaterialTheme.typography.headlineMedium,
+                                            fontWeight = FontWeight.Light,
+                                            color = NeonEmerald
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Authentication Method Selector
+                            SingleChoiceSegmentedButtonRow(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 20.dp)
+                            ) {
+                                val tabs = listOf(
+                                    Triple(AuthMethod.EMAIL_PASSWORD, "Email", "auth_method_email_tab"),
+                                    Triple(AuthMethod.EMAIL_OTP, "Email OTP", "auth_method_email_otp_tab"),
+                                    Triple(AuthMethod.PHONE_OTP, "Phone", "auth_method_phone_tab")
+                                )
+                                tabs.forEachIndexed { index, (method, label, tag) ->
+                                    SegmentedButton(
+                                        selected = authMethod == method,
+                                        onClick = {
+                                            if (!loading) {
+                                                authMethod = method
+                                                otpCode = ""
+                                            }
+                                        },
+                                        shape = SegmentedButtonDefaults.itemShape(
+                                            index = index,
+                                            count = tabs.size
+                                        ),
+                                        colors = SegmentedButtonDefaults.colors(
+                                            activeContainerColor = NeonEmerald.copy(alpha = 0.18f),
+                                            activeContentColor = NeonEmerald,
+                                            activeBorderColor = NeonEmerald
+                                        ),
+                                        modifier = Modifier.testTag(tag)
+                                    ) {
+                                        Text(label, maxLines = 1)
+                                    }
+                                }
+                            }
+
+                            when (authMethod) {
+                                AuthMethod.EMAIL_PASSWORD -> {
                                     Text(
-                                        text = "Rimont",
-                                        style = MaterialTheme.typography.headlineMedium,
-                                        fontWeight = FontWeight.Black,
+                                        text = if (isSignUpMode) "Create Account" else "Welcome Back",
+                                        style = MaterialTheme.typography.displayMedium,
+                                        fontWeight = FontWeight.Bold,
                                         color = MaterialTheme.colorScheme.onBackground
                                     )
+                                    Spacer(modifier = Modifier.height(8.dp))
                                     Text(
-                                        text = "Pay",
-                                        style = MaterialTheme.typography.headlineMedium,
-                                        fontWeight = FontWeight.Light,
-                                        color = MaterialTheme.colorScheme.primary
+                                        text = if (isSignUpMode) {
+                                            "Register your RimontPay account with email and a strong password."
+                                        } else {
+                                            "Sign in to your RimontPay account using your email and password."
+                                        },
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
+                                    )
+                                    Spacer(modifier = Modifier.height(24.dp))
+
+                                    OutlinedTextField(
+                                        value = emailAddress,
+                                        onValueChange = { emailAddress = it },
+                                        label = { Text("Email Address") },
+                                        placeholder = { Text("you@example.com") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Email,
+                                                contentDescription = null,
+                                                tint = NeonEmerald
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
+                                        singleLine = true,
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = NeonEmerald,
+                                            focusedLabelColor = NeonEmerald
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("email_input_field")
+                                    )
+
+                                    Spacer(modifier = Modifier.height(16.dp))
+
+                                    OutlinedTextField(
+                                        value = emailPassword,
+                                        onValueChange = { emailPassword = it },
+                                        label = { Text("Password") },
+                                        placeholder = {
+                                            Text(if (isSignUpMode) "At least 12 characters" else "Enter password")
+                                        },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                        visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Lock,
+                                                contentDescription = null,
+                                                tint = NeonEmerald
+                                            )
+                                        },
+                                        trailingIcon = {
+                                            IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                                Icon(
+                                                    imageVector = if (passwordVisible) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                                    contentDescription = if (passwordVisible) "Hide password" else "Show password",
+                                                    tint = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+                                                )
+                                            }
+                                        },
+                                        supportingText = if (isSignUpMode) {
+                                            {
+                                                Text(
+                                                    text = "Minimum ${SupabaseAuthRepository.MIN_PASSWORD_LENGTH} characters (${emailPassword.length}/${SupabaseAuthRepository.MIN_PASSWORD_LENGTH})",
+                                                    color = if (emailPassword.length >= SupabaseAuthRepository.MIN_PASSWORD_LENGTH) {
+                                                        NeonEmerald
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+                                                    }
+                                                )
+                                            }
+                                        } else null,
+                                        shape = RoundedCornerShape(16.dp),
+                                        singleLine = true,
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = NeonEmerald,
+                                            focusedLabelColor = NeonEmerald
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("password_input_field")
+                                    )
+
+                                    Spacer(modifier = Modifier.height(24.dp))
+
+                                    val isEmailValid = emailAddress.trim().contains("@") && emailAddress.trim().contains(".")
+                                    val isPasswordValid = if (isSignUpMode) {
+                                        emailPassword.length >= SupabaseAuthRepository.MIN_PASSWORD_LENGTH
+                                    } else {
+                                        emailPassword.isNotBlank()
+                                    }
+
+                                    Button(
+                                        onClick = {
+                                            if (isSignUpMode) {
+                                                viewModel.signUpWithEmail(emailAddress, emailPassword)
+                                            } else {
+                                                viewModel.signInWithEmail(emailAddress, emailPassword)
+                                            }
+                                        },
+                                        enabled = isEmailValid && isPasswordValid && !loading,
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = NeonEmerald,
+                                            contentColor = Color.Black
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(56.dp)
+                                            .testTag("email_submit_button")
+                                    ) {
+                                        if (loading) {
+                                            CircularProgressIndicator(
+                                                color = Color.Black,
+                                                modifier = Modifier.size(24.dp)
+                                            )
+                                        } else {
+                                            Text(
+                                                text = if (isSignUpMode) "Create Account" else "Sign In",
+                                                fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.labelLarge
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(12.dp))
+
+                                    TextButton(
+                                        onClick = { isSignUpMode = !isSignUpMode },
+                                        enabled = !loading,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("toggle_signup_mode_button")
+                                    ) {
+                                        Text(
+                                            text = if (isSignUpMode) {
+                                                "Already have an account? Sign In"
+                                            } else {
+                                                "New to RimontPay? Create Account"
+                                            },
+                                            color = NeonEmerald,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+
+                                AuthMethod.EMAIL_OTP -> {
+                                    Text(
+                                        text = "Email Verification",
+                                        style = MaterialTheme.typography.displayMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = "We'll send an 8-digit verification code to your email address.",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
+                                    )
+                                    Spacer(modifier = Modifier.height(24.dp))
+
+                                    OutlinedTextField(
+                                        value = emailAddress,
+                                        onValueChange = { emailAddress = it },
+                                        label = { Text("Email Address") },
+                                        placeholder = { Text("you@example.com") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Email,
+                                                contentDescription = null,
+                                                tint = NeonEmerald
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
+                                        singleLine = true,
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = NeonEmerald,
+                                            focusedLabelColor = NeonEmerald
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("email_otp_input_field")
+                                    )
+
+                                    Spacer(modifier = Modifier.height(24.dp))
+
+                                    Button(
+                                        onClick = {
+                                            viewModel.requestEmailOtp(emailAddress, createUser = true)
+                                        },
+                                        enabled = emailAddress.trim().contains("@") && !loading,
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = NeonEmerald,
+                                            contentColor = Color.Black
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(56.dp)
+                                            .testTag("send_email_otp_button")
+                                    ) {
+                                        if (loading) {
+                                            CircularProgressIndicator(
+                                                color = Color.Black,
+                                                modifier = Modifier.size(24.dp)
+                                            )
+                                        } else {
+                                            Text(
+                                                "Send Email Code",
+                                                fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.labelLarge
+                                            )
+                                        }
+                                    }
+                                }
+
+                                AuthMethod.PHONE_OTP -> {
+                                    Text(
+                                        text = "Enter Phone Number",
+                                        style = MaterialTheme.typography.displayMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = MaterialTheme.colorScheme.onBackground
+                                    )
+                                    Spacer(modifier = Modifier.height(8.dp))
+                                    Text(
+                                        text = "We'll send a 6-digit security code via SMS to verify your phone number.",
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
+                                    )
+                                    Spacer(modifier = Modifier.height(24.dp))
+
+                                    OutlinedTextField(
+                                        value = phoneNumber,
+                                        onValueChange = { if (it.length <= 16) phoneNumber = it },
+                                        label = { Text("Phone Number") },
+                                        placeholder = { Text("+2348012345678") },
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Default.Phone,
+                                                contentDescription = null,
+                                                tint = NeonEmerald
+                                            )
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
+                                        singleLine = true,
+                                        colors = OutlinedTextFieldDefaults.colors(
+                                            focusedBorderColor = NeonEmerald,
+                                            focusedLabelColor = NeonEmerald
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("phone_input_field")
+                                    )
+
+                                    Spacer(modifier = Modifier.height(24.dp))
+
+                                    Button(
+                                        onClick = {
+                                            if (phoneNumber.length >= 10) {
+                                                viewModel.requestOtp(phoneNumber)
+                                            }
+                                        },
+                                        enabled = phoneNumber.length >= 10 && !loading,
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = NeonEmerald,
+                                            contentColor = Color.Black
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(56.dp)
+                                            .testTag("send_otp_button")
+                                    ) {
+                                        if (loading) {
+                                            CircularProgressIndicator(
+                                                color = Color.Black,
+                                                modifier = Modifier.size(24.dp)
+                                            )
+                                        } else {
+                                            Text(
+                                                "Send Verification Code",
+                                                fontWeight = FontWeight.Bold,
+                                                style = MaterialTheme.typography.labelLarge
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.height(12.dp))
+
+                                    Text(
+                                        text = "SMS login requires live SMS gateway credentials (or Supabase test numbers). Use Email Sign-In if SMS delivery fails.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        textAlign = TextAlign.Center,
+                                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.55f),
+                                        modifier = Modifier.fillMaxWidth()
                                     )
                                 }
                             }
-                            Text(
-                                text = "Enter Phone Number",
-                                style = MaterialTheme.typography.displayMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onBackground
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = "We'll send a 4-digit security code to verify your phone number.",
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
-                            )
-                            Spacer(modifier = Modifier.height(36.dp))
+                        }
 
-                            OutlinedTextField(
-                                value = phoneNumber,
-                                onValueChange = { if (it.length <= 11) phoneNumber = it },
-                                label = { Text("Phone Number") },
-                                placeholder = { Text("08123456789") },
-                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Phone,
-                                        contentDescription = null,
-                                        tint = NeonEmerald
-                                    )
-                                },
-                                shape = RoundedCornerShape(16.dp),
-                                singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = NeonEmerald,
-                                    focusedLabelColor = NeonEmerald
-                                ),
+                        is AuthState.EmailConfirmationRequired -> {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .testTag("phone_input_field")
-                            )
-
-                            Spacer(modifier = Modifier.height(24.dp))
-
-                            Button(
-                                onClick = {
-                                    if (phoneNumber.length >= 10) {
-                                        viewModel.requestOtp(phoneNumber)
-                                    }
-                                },
-                                enabled = phoneNumber.length >= 10 && !loading,
-                                shape = RoundedCornerShape(16.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald, contentColor = Color.Black),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(56.dp)
-                                    .testTag("send_otp_button")
+                                    .padding(vertical = 16.dp)
                             ) {
-                                if (loading) {
-                                    CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(24.dp))
-                                } else {
-                                    Text("Send Verification Code", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
+                                Icon(
+                                    imageVector = Icons.Default.MarkEmailRead,
+                                    contentDescription = "Email confirmation required",
+                                    tint = NeonEmerald,
+                                    modifier = Modifier.size(72.dp)
+                                )
+                                Spacer(modifier = Modifier.height(20.dp))
+                                Text(
+                                    text = "Confirm Your Email",
+                                    style = MaterialTheme.typography.displayMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    textAlign = TextAlign.Center,
+                                    color = MaterialTheme.colorScheme.onBackground
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+                                Text(
+                                    text = state.message,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    textAlign = TextAlign.Center,
+                                    color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.75f)
+                                )
+                                Spacer(modifier = Modifier.height(32.dp))
+                                Button(
+                                    onClick = {
+                                        authMethod = AuthMethod.EMAIL_PASSWORD
+                                        isSignUpMode = false
+                                        emailAddress = state.email.ifBlank { emailAddress }
+                                        viewModel.clearAuthState()
+                                    },
+                                    shape = RoundedCornerShape(16.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = NeonEmerald,
+                                        contentColor = Color.Black
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(56.dp)
+                                        .testTag("go_to_signin_button")
+                                ) {
+                                    Text(
+                                        "Back to Sign In",
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
                                 }
                             }
                         }
 
                         is AuthState.OtpSent, is AuthState.Verifying -> {
                             val loading = state is AuthState.Verifying
-                            val infoMessage = if (state is AuthState.OtpSent) state.message else ""
-                            
+                            val otpSentState = state as? AuthState.OtpSent
+                            val infoMessage = otpSentState?.message ?: ""
+                            val targetEmail = otpSentState?.email?.takeIf { it.isNotBlank() }
+                                ?: if (authMethod == AuthMethod.EMAIL_OTP) emailAddress.trim() else ""
+                            val targetPhone = otpSentState?.phone?.takeIf { it.isNotBlank() }
+                                ?: if (authMethod == AuthMethod.PHONE_OTP) phoneNumber else ""
+                            val isEmailOtp = targetEmail.isNotBlank() && targetPhone.isBlank()
+                            val requiredDigits = if (isEmailOtp) {
+                                SupabaseAuthRepository.EMAIL_OTP_LENGTH
+                            } else {
+                                SupabaseAuthRepository.PHONE_OTP_LENGTH
+                            }
+                            val targetDisplay = if (isEmailOtp) targetEmail else targetPhone
+
                             Text(
-                                text = "Verify Phone Number",
+                                text = if (isEmailOtp) "Verify Email Code" else "Verify Phone Number",
                                 style = MaterialTheme.typography.displayMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "Enter the 4-digit code sent to $phoneNumber. $infoMessage",
+                                text = "Enter the $requiredDigits-digit code sent to $targetDisplay. $infoMessage",
                                 style = MaterialTheme.typography.bodyLarge,
                                 color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
                             )
-                            Spacer(modifier = Modifier.height(36.dp))
+                            Spacer(modifier = Modifier.height(32.dp))
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceEvenly
+                                horizontalArrangement = Arrangement.spacedBy(
+                                    if (requiredDigits > 6) 6.dp else 8.dp,
+                                    Alignment.CenterHorizontally
+                                )
                             ) {
-                                repeat(4) { index ->
+                                repeat(requiredDigits) { index ->
                                     val char = otpCode.getOrNull(index)?.toString() ?: ""
                                     Box(
                                         contentAlignment = Alignment.Center,
                                         modifier = Modifier
-                                            .size(64.dp)
+                                            .size(if (requiredDigits > 6) 38.dp else 48.dp)
                                             .background(
                                                 color = MaterialTheme.colorScheme.surfaceVariant,
-                                                shape = RoundedCornerShape(16.dp)
+                                                shape = RoundedCornerShape(10.dp)
                                             )
                                     ) {
                                         Text(
@@ -504,8 +912,12 @@ fun AuthScreen(
 
                             OutlinedTextField(
                                 value = otpCode,
-                                onValueChange = { if (it.length <= 4) otpCode = it },
-                                label = { Text("Enter OTP") },
+                                onValueChange = {
+                                    if (it.length <= requiredDigits && it.all { ch -> ch.isDigit() }) {
+                                        otpCode = it
+                                    }
+                                },
+                                label = { Text("Enter $requiredDigits-Digit OTP") },
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                 shape = RoundedCornerShape(16.dp),
                                 singleLine = true,
@@ -522,22 +934,36 @@ fun AuthScreen(
 
                             Button(
                                 onClick = {
-                                    if (otpCode.length == 4) {
-                                        viewModel.verifyOtp(phoneNumber, otpCode)
+                                    if (otpCode.length == requiredDigits) {
+                                        if (isEmailOtp) {
+                                            viewModel.verifyEmailOtp(targetEmail, otpCode)
+                                        } else {
+                                            viewModel.verifyOtp(targetPhone, otpCode)
+                                        }
                                     }
                                 },
-                                enabled = otpCode.length == 4 && !loading,
+                                enabled = otpCode.length == requiredDigits && !loading,
                                 shape = RoundedCornerShape(16.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald, contentColor = Color.Black),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = NeonEmerald,
+                                    contentColor = Color.Black
+                                ),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(56.dp)
                                     .testTag("verify_otp_button")
                             ) {
                                 if (loading) {
-                                    CircularProgressIndicator(color = Color.Black, modifier = Modifier.size(24.dp))
+                                    CircularProgressIndicator(
+                                        color = Color.Black,
+                                        modifier = Modifier.size(24.dp)
+                                    )
                                 } else {
-                                    Text("Verify Code", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
+                                    Text(
+                                        "Verify Code",
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
                                 }
                             }
                         }
@@ -566,7 +992,10 @@ fun AuthScreen(
                                 leadingIcon = { Icon(Icons.Default.Person, null, tint = NeonEmerald) },
                                 shape = RoundedCornerShape(16.dp),
                                 singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = NeonEmerald, focusedLabelColor = NeonEmerald),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = NeonEmerald,
+                                    focusedLabelColor = NeonEmerald
+                                ),
                                 modifier = Modifier.fillMaxWidth().testTag("profile_name_input")
                             )
 
@@ -580,7 +1009,10 @@ fun AuthScreen(
                                 leadingIcon = { Icon(Icons.Default.Email, null, tint = NeonEmerald) },
                                 shape = RoundedCornerShape(16.dp),
                                 singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = NeonEmerald, focusedLabelColor = NeonEmerald),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = NeonEmerald,
+                                    focusedLabelColor = NeonEmerald
+                                ),
                                 modifier = Modifier.fillMaxWidth().testTag("profile_email_input")
                             )
 
@@ -596,7 +1028,10 @@ fun AuthScreen(
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
                                 shape = RoundedCornerShape(16.dp),
                                 singleLine = true,
-                                colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = NeonEmerald, focusedLabelColor = NeonEmerald),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = NeonEmerald,
+                                    focusedLabelColor = NeonEmerald
+                                ),
                                 modifier = Modifier.fillMaxWidth().testTag("profile_pin_input")
                             )
 
@@ -610,13 +1045,20 @@ fun AuthScreen(
                                 },
                                 enabled = fullName.isNotEmpty() && emailAddress.contains("@") && password.length == 4,
                                 shape = RoundedCornerShape(16.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald, contentColor = Color.Black),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = NeonEmerald,
+                                    contentColor = Color.Black
+                                ),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(56.dp)
                                     .testTag("save_profile_button")
                             ) {
-                                Text("Create Profile", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelLarge)
+                                Text(
+                                    "Create Profile",
+                                    fontWeight = FontWeight.Bold,
+                                    style = MaterialTheme.typography.labelLarge
+                                )
                             }
                         }
 
@@ -654,7 +1096,10 @@ fun AuthScreen(
                                         viewModel.completeBiometricSetup(true)
                                     },
                                     shape = RoundedCornerShape(16.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald, contentColor = Color.Black),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = NeonEmerald,
+                                        contentColor = Color.Black
+                                    ),
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .height(56.dp)
@@ -671,7 +1116,10 @@ fun AuthScreen(
                                     },
                                     modifier = Modifier.testTag("skip_biometric_button")
                                 ) {
-                                    Text("Skip for Now", color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f))
+                                    Text(
+                                        "Skip for Now",
+                                        color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.6f)
+                                    )
                                 }
                             }
                         }
@@ -701,14 +1149,54 @@ fun AuthScreen(
                                     textAlign = TextAlign.Center,
                                     color = MaterialTheme.colorScheme.onBackground.copy(alpha = 0.7f)
                                 )
-                                Spacer(modifier = Modifier.height(36.dp))
-                                Button(
-                                    onClick = { viewModel.clearAuthState() },
-                                    shape = RoundedCornerShape(16.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald, contentColor = Color.Black),
-                                    modifier = Modifier.fillMaxWidth().height(56.dp)
+                                Spacer(modifier = Modifier.height(32.dp))
+                                if (state.code == SupabaseAuthErrorCode.PHONE_PROVIDER_DISABLED ||
+                                    state.code == SupabaseAuthErrorCode.SMS_DELIVERY_UNAVAILABLE
                                 ) {
-                                    Text("Try Again", fontWeight = FontWeight.Bold)
+                                    Button(
+                                        onClick = {
+                                            authMethod = AuthMethod.EMAIL_PASSWORD
+                                            otpCode = ""
+                                            viewModel.clearAuthState()
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = NeonEmerald,
+                                            contentColor = Color.Black
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(56.dp)
+                                            .testTag("switch_to_email_button")
+                                    ) {
+                                        Text("Use Email Sign In Instead", fontWeight = FontWeight.Bold)
+                                    }
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    OutlinedButton(
+                                        onClick = {
+                                            otpCode = ""
+                                            viewModel.clearAuthState()
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
+                                        modifier = Modifier.fillMaxWidth().height(52.dp)
+                                    ) {
+                                        Text("Back")
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = {
+                                            otpCode = ""
+                                            viewModel.clearAuthState()
+                                        },
+                                        shape = RoundedCornerShape(16.dp),
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = NeonEmerald,
+                                            contentColor = Color.Black
+                                        ),
+                                        modifier = Modifier.fillMaxWidth().height(56.dp)
+                                    ) {
+                                        Text("Try Again", fontWeight = FontWeight.Bold)
+                                    }
                                 }
                             }
                         }

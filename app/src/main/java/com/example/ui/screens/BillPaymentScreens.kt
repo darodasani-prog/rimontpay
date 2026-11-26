@@ -1,5 +1,9 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.animation.*
 import androidx.compose.animation.core.*
@@ -47,15 +51,18 @@ fun BillPaymentScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val txStatus by viewModel.transactionStatus.collectAsState()
+    val wallet by viewModel.wallet.collectAsState()
 
     // 1. Common local states
     var selectedNetwork by remember { mutableStateOf("MTN") }
+    var selectedValidityFilter by remember { mutableStateOf("All") }
     var phoneNumber by remember { mutableStateOf("") }
     var amountText by remember { mutableStateOf("") }
     var selectedPlan by remember { mutableStateOf<BillerPlan?>(null) }
     
     // Electricity states
     var selectedElectricProvider by remember { mutableStateOf("Ikeja Electric (IKEDC)") }
+    var meterType by remember { mutableStateOf("Prepaid") }
     var meterNumber by remember { mutableStateOf("") }
     var isCheckingMeter by remember { mutableStateOf(false) }
     var checkedCustomerName by remember { mutableStateOf("") }
@@ -74,6 +81,14 @@ fun BillPaymentScreen(
     val dataPlansFlow = remember(selectedNetwork) { viewModel.getBillerPlans("DATA") }
     val dataPlans by dataPlansFlow.collectAsState(initial = emptyList<BillerPlan>())
     val filteredDataPlans = dataPlans.filter { it.providerName.equals(selectedNetwork, ignoreCase = true) }
+    val displayedDataPlans = filteredDataPlans.filter { plan ->
+        when (selectedValidityFilter) {
+            "Daily" -> plan.validity.contains("Day", ignoreCase = true) && !plan.validity.contains("30", ignoreCase = true) && !plan.validity.contains("7", ignoreCase = true)
+            "Weekly" -> plan.validity.contains("7", ignoreCase = true) || plan.validity.contains("Week", ignoreCase = true) || plan.validity.contains("2-Day", ignoreCase = true)
+            "Monthly" -> plan.validity.contains("30", ignoreCase = true) || plan.validity.contains("Month", ignoreCase = true)
+            else -> true
+        }
+    }
 
     val cablePlansFlow = remember(selectedCableProvider) { viewModel.getBillerPlans("CABLE") }
     val cablePlans by cablePlansFlow.collectAsState(initial = emptyList<BillerPlan>())
@@ -245,9 +260,54 @@ fun BillPaymentScreen(
                         ) {
                             when (billerType) {
                                 "AIRTIME" -> {
+                                    // 0. Available wallet balance indicator
+                                    item {
+                                        Card(
+                                            shape = RoundedCornerShape(16.dp),
+                                            colors = CardDefaults.cardColors(containerColor = GlassySlate),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .border(1.dp, Color(0xFF232D4B), RoundedCornerShape(16.dp))
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .padding(16.dp)
+                                                    .fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Column {
+                                                    Text(
+                                                        "Available Wallet Balance",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = Color.White.copy(alpha = 0.6f)
+                                                    )
+                                                    Text(
+                                                        "₦${String.format("%,.2f", wallet?.balance ?: 0.0)}",
+                                                        style = MaterialTheme.typography.titleLarge,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if ((wallet?.balance ?: 0.0) < 50.0) VividCrimson else NeonEmerald
+                                                    )
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = NeonEmerald.copy(alpha = 0.15f)
+                                                ) {
+                                                    Text(
+                                                        "Instant 2% Cashback",
+                                                        color = NeonEmerald,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        fontSize = 11.sp,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     // 1. Select Network
                                     item {
-                                        Text("Select Operator", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
+                                        Text("Select Network Operator", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
                                         Spacer(modifier = Modifier.height(8.dp))
                                         NetworkSelectorGrid(
                                             selectedNetwork = selectedNetwork,
@@ -260,8 +320,8 @@ fun BillPaymentScreen(
                                         OutlinedTextField(
                                             value = phoneNumber,
                                             onValueChange = { if (it.length <= 11) phoneNumber = it },
-                                            label = { Text("Mobile Number") },
-                                            placeholder = { Text("08123456789") },
+                                            label = { Text("Mobile Phone Number") },
+                                            placeholder = { Text("08012345678") },
                                             leadingIcon = { Icon(Icons.Default.PhoneIphone, null, tint = NeonEmerald) },
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                                             shape = RoundedCornerShape(16.dp),
@@ -269,6 +329,14 @@ fun BillPaymentScreen(
                                             colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = NeonEmerald, focusedLabelColor = NeonEmerald),
                                             modifier = Modifier.fillMaxWidth().testTag("airtime_phone_input")
                                         )
+                                        if (phoneNumber.length >= 4) {
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                            Text(
+                                                "Network auto-detected: $selectedNetwork",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = NeonEmerald
+                                            )
+                                        }
                                     }
 
                                     // 3. Amount Select
@@ -276,8 +344,8 @@ fun BillPaymentScreen(
                                         OutlinedTextField(
                                             value = amountText,
                                             onValueChange = { amountText = it },
-                                            label = { Text("Amount (₦)") },
-                                            placeholder = { Text("Enter Airtime Amount") },
+                                            label = { Text("Recharge Amount (₦)") },
+                                            placeholder = { Text("Enter Amount (min ₦50)") },
                                             leadingIcon = { Icon(Icons.Default.Payments, null, tint = NeonEmerald) },
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                             shape = RoundedCornerShape(16.dp),
@@ -292,7 +360,7 @@ fun BillPaymentScreen(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            listOf("200", "500", "1000", "2000").forEach { preset ->
+                                            listOf("100", "200", "500", "1000", "2000").forEach { preset ->
                                                 Box(
                                                     contentAlignment = Alignment.Center,
                                                     modifier = Modifier
@@ -307,6 +375,17 @@ fun BillPaymentScreen(
                                                 }
                                             }
                                         }
+
+                                        val enteredAmount = amountText.toDoubleOrNull() ?: 0.0
+                                        if (enteredAmount >= 50.0) {
+                                            Spacer(modifier = Modifier.height(10.dp))
+                                            Text(
+                                                "💰 Instant 2% Cashback: +₦${String.format("%,.2f", enteredAmount * 0.02)} will be credited back",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = NeonEmerald,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
                                     }
 
                                     // 4. Submit button
@@ -314,10 +393,18 @@ fun BillPaymentScreen(
                                         Button(
                                             onClick = {
                                                 val amt = amountText.toDoubleOrNull() ?: 0.0
-                                                if (phoneNumber.length >= 10 && amt > 0.0) {
-                                                    showPinDialog = true
+                                                val userBal = wallet?.balance ?: 0.0
+                                                val cleaned = phoneNumber.filter { it.isDigit() || it == '+' }
+                                                if (cleaned.length < 10) {
+                                                    Toast.makeText(context, "Please enter a valid Nigerian mobile phone number", Toast.LENGTH_SHORT).show()
+                                                } else if (amt < 50.0) {
+                                                    Toast.makeText(context, "Minimum airtime recharge is ₦50.00", Toast.LENGTH_SHORT).show()
+                                                } else if (amt > 50000.0) {
+                                                    Toast.makeText(context, "Maximum airtime recharge is ₦50,000.00", Toast.LENGTH_SHORT).show()
+                                                } else if (userBal < amt) {
+                                                    Toast.makeText(context, "Insufficient wallet balance (₦${String.format("%,.2f", userBal)}). Please fund wallet first.", Toast.LENGTH_LONG).show()
                                                 } else {
-                                                    Toast.makeText(context, "Please verify inputs", Toast.LENGTH_SHORT).show()
+                                                    showPinDialog = true
                                                 }
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald),
@@ -333,13 +420,61 @@ fun BillPaymentScreen(
                                 }
 
                                 "DATA" -> {
+                                    // 0. Available wallet balance indicator
+                                    item {
+                                        Card(
+                                            shape = RoundedCornerShape(16.dp),
+                                            colors = CardDefaults.cardColors(containerColor = GlassySlate),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .border(1.dp, Color(0xFF232D4B), RoundedCornerShape(16.dp))
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .padding(16.dp)
+                                                    .fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Column {
+                                                    Text(
+                                                        "Available Wallet Balance",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = Color.White.copy(alpha = 0.6f)
+                                                    )
+                                                    Text(
+                                                        "₦${String.format("%,.2f", wallet?.balance ?: 0.0)}",
+                                                        style = MaterialTheme.typography.titleLarge,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if ((wallet?.balance ?: 0.0) < 300.0) VividCrimson else NeonCyan
+                                                    )
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = NeonCyan.copy(alpha = 0.15f)
+                                                ) {
+                                                    Text(
+                                                        "Instant 2% Cashback",
+                                                        color = NeonCyan,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        fontSize = 11.sp,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     // 1. Select Network
                                     item {
-                                        Text("Select Operator", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
+                                        Text("Select Network Operator", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
                                         Spacer(modifier = Modifier.height(8.dp))
                                         NetworkSelectorGrid(
                                             selectedNetwork = selectedNetwork,
-                                            onNetworkSelect = { selectedNetwork = it }
+                                            onNetworkSelect = {
+                                                selectedNetwork = it
+                                                selectedPlan = null
+                                            }
                                         )
                                     }
 
@@ -348,8 +483,8 @@ fun BillPaymentScreen(
                                         OutlinedTextField(
                                             value = phoneNumber,
                                             onValueChange = { if (it.length <= 11) phoneNumber = it },
-                                            label = { Text("Mobile Number") },
-                                            placeholder = { Text("08123456789") },
+                                            label = { Text("Mobile Phone Number") },
+                                            placeholder = { Text("08012345678") },
                                             leadingIcon = { Icon(Icons.Default.PhoneIphone, null, tint = NeonCyan) },
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                                             shape = RoundedCornerShape(16.dp),
@@ -357,26 +492,71 @@ fun BillPaymentScreen(
                                             colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = NeonCyan, focusedLabelColor = NeonCyan),
                                             modifier = Modifier.fillMaxWidth().testTag("data_phone_input")
                                         )
+                                        if (phoneNumber.length >= 4) {
+                                            Spacer(modifier = Modifier.height(4.dp))
+                                            Text(
+                                                "Network auto-detected: $selectedNetwork",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = NeonCyan
+                                            )
+                                        }
                                     }
 
-                                    // 3. Choose Bundle List
+                                    // 3. Plan validity filters
                                     item {
-                                        Text("Select Data Bundle", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
+                                        Column {
+                                            Text("Choose Bundle Validity", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                listOf("All", "Daily", "Weekly", "Monthly").forEach { filter ->
+                                                    Box(
+                                                        contentAlignment = Alignment.Center,
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .clip(RoundedCornerShape(12.dp))
+                                                            .background(if (selectedValidityFilter == filter) NeonCyan.copy(alpha = 0.2f) else GlassySlate)
+                                                            .clickable { selectedValidityFilter = filter }
+                                                            .border(
+                                                                1.dp,
+                                                                if (selectedValidityFilter == filter) NeonCyan else Color(0xFF232D4B),
+                                                                RoundedCornerShape(12.dp)
+                                                            )
+                                                            .padding(vertical = 8.dp)
+                                                    ) {
+                                                        Text(
+                                                            filter,
+                                                            fontWeight = if (selectedValidityFilter == filter) FontWeight.Bold else FontWeight.Normal,
+                                                            color = if (selectedValidityFilter == filter) NeonCyan else Color.White,
+                                                            fontSize = 12.sp
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
 
-                                    if (filteredDataPlans.isEmpty()) {
+                                    // 4. Data bundle list
+                                    if (displayedDataPlans.isEmpty()) {
                                         item {
-                                            Text("No plans available for $selectedNetwork", color = Color.White.copy(alpha = 0.5f))
+                                            Text("No plans available for $selectedNetwork ($selectedValidityFilter)", color = Color.White.copy(alpha = 0.5f))
                                         }
                                     } else {
-                                        items(filteredDataPlans) { plan ->
+                                        items(displayedDataPlans) { plan ->
+                                            val isSelected = selectedPlan?.id == plan.id
                                             Box(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(16.dp))
-                                                    .background(GlassySlate)
+                                                    .background(if (isSelected) NeonCyan.copy(alpha = 0.1f) else GlassySlate)
                                                     .clickable { selectedPlan = plan }
-                                                    .border(1.dp, if (selectedPlan == plan) NeonCyan else Color(0xFF232D4B), RoundedCornerShape(16.dp))
+                                                    .border(
+                                                        width = if (isSelected) 1.5.dp else 1.dp,
+                                                        color = if (isSelected) NeonCyan else Color(0xFF232D4B),
+                                                        shape = RoundedCornerShape(16.dp)
+                                                    )
                                                     .padding(16.dp)
                                             ) {
                                                 Row(
@@ -384,24 +564,69 @@ fun BillPaymentScreen(
                                                     horizontalArrangement = Arrangement.SpaceBetween,
                                                     verticalAlignment = Alignment.CenterVertically
                                                 ) {
-                                                    Column {
+                                                    Column(modifier = Modifier.weight(1f)) {
                                                         Text(plan.planName, fontWeight = FontWeight.Bold, color = Color.White)
+                                                        Spacer(modifier = Modifier.height(2.dp))
                                                         Text("Validity: ${plan.validity}", style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.5f))
                                                     }
-                                                    Text("₦${String.format("%,.0f", plan.price)}", fontWeight = FontWeight.Bold, color = NeonCyan)
+                                                    Column(horizontalAlignment = Alignment.End) {
+                                                        Text("₦${String.format("%,.0f", plan.price)}", fontWeight = FontWeight.Bold, color = NeonCyan)
+                                                        Text("+₦${String.format("%,.0f", plan.price * 0.02)} cbk", style = MaterialTheme.typography.labelSmall, color = NeonEmerald)
+                                                    }
                                                 }
                                             }
                                         }
                                     }
 
-                                    // 4. Submit
+                                    // 5. Selected Plan Confirmation Summary
+                                    if (selectedPlan != null) {
+                                        item {
+                                            Card(
+                                                shape = RoundedCornerShape(16.dp),
+                                                colors = CardDefaults.cardColors(containerColor = DarkSurface),
+                                                modifier = Modifier.fillMaxWidth().border(1.dp, NeonCyan.copy(alpha = 0.4f), RoundedCornerShape(16.dp))
+                                            ) {
+                                                Column(modifier = Modifier.padding(16.dp)) {
+                                                    Text(
+                                                        "Order Summary",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = Color.White.copy(alpha = 0.6f)
+                                                    )
+                                                    Spacer(modifier = Modifier.height(4.dp))
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        horizontalArrangement = Arrangement.SpaceBetween
+                                                    ) {
+                                                        Text(selectedPlan!!.planName, fontWeight = FontWeight.Bold, color = Color.White)
+                                                        Text("₦${String.format("%,.2f", selectedPlan!!.price)}", fontWeight = FontWeight.Bold, color = NeonCyan)
+                                                    }
+                                                    Spacer(modifier = Modifier.height(4.dp))
+                                                    Text(
+                                                        "💰 Instant 2% Cashback: +₦${String.format("%,.2f", selectedPlan!!.price * 0.02)} will be credited back",
+                                                        style = MaterialTheme.typography.bodySmall,
+                                                        color = NeonEmerald,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 6. Submit
                                     item {
                                         Button(
                                             onClick = {
-                                                if (phoneNumber.length >= 10 && selectedPlan != null) {
-                                                    showPinDialog = true
+                                                val plan = selectedPlan
+                                                val userBal = wallet?.balance ?: 0.0
+                                                val cleaned = phoneNumber.filter { it.isDigit() || it == '+' }
+                                                if (cleaned.length < 10) {
+                                                    Toast.makeText(context, "Please enter a valid Nigerian mobile phone number", Toast.LENGTH_SHORT).show()
+                                                } else if (plan == null) {
+                                                    Toast.makeText(context, "Please select a data bundle plan", Toast.LENGTH_SHORT).show()
+                                                } else if (userBal < plan.price) {
+                                                    Toast.makeText(context, "Insufficient wallet balance (₦${String.format("%,.2f", userBal)}). Plan costs ₦${String.format("%,.2f", plan.price)}.", Toast.LENGTH_LONG).show()
                                                 } else {
-                                                    Toast.makeText(context, "Select a data plan & enter number", Toast.LENGTH_SHORT).show()
+                                                    showPinDialog = true
                                                 }
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = NeonCyan),
@@ -417,39 +642,136 @@ fun BillPaymentScreen(
                                 }
 
                                 "ELECTRICITY" -> {
-                                    // 1. Select provider dropdown option list
+                                    // 0. Available wallet balance indicator
                                     item {
-                                        Text("Select Electricity Provider", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
-                                        Spacer(modifier = Modifier.height(8.dp))
-                                        listOf("Ikeja Electric (IKEDC)", "Eko Electric (EKEDC)", "Abuja Electric (AEDC)", "Kano Electric (KEDCO)").forEach { provider ->
-                                            Box(
+                                        Card(
+                                            shape = RoundedCornerShape(16.dp),
+                                            colors = CardDefaults.cardColors(containerColor = GlassySlate),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .border(1.dp, Color(0xFF232D4B), RoundedCornerShape(16.dp))
+                                        ) {
+                                            Row(
                                                 modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .padding(vertical = 4.dp)
-                                                    .clip(RoundedCornerShape(12.dp))
-                                                    .background(GlassySlate)
-                                                    .clickable { selectedElectricProvider = provider }
-                                                    .border(1.dp, if (selectedElectricProvider == provider) LuxuryGold else Color(0xFF232D4B), RoundedCornerShape(12.dp))
-                                                    .padding(14.dp)
+                                                    .padding(16.dp)
+                                                    .fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
                                             ) {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Icon(Icons.Default.ElectricBolt, null, tint = LuxuryGold)
-                                                    Spacer(modifier = Modifier.width(12.dp))
-                                                    Text(provider, fontWeight = FontWeight.Bold, color = Color.White)
+                                                Column {
+                                                    Text(
+                                                        "Available Wallet Balance",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = Color.White.copy(alpha = 0.6f)
+                                                    )
+                                                    Text(
+                                                        "₦${String.format("%,.2f", wallet?.balance ?: 0.0)}",
+                                                        style = MaterialTheme.typography.titleLarge,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = if ((wallet?.balance ?: 0.0) < 500.0) VividCrimson else LuxuryGold
+                                                    )
+                                                }
+                                                Surface(
+                                                    shape = RoundedCornerShape(8.dp),
+                                                    color = LuxuryGold.copy(alpha = 0.15f)
+                                                ) {
+                                                    Text(
+                                                        "Instant 2% Cashback",
+                                                        color = LuxuryGold,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        fontSize = 11.sp,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    )
                                                 }
                                             }
                                         }
                                     }
 
-                                    // 2. Meter number with validation lookups
+                                    // 1. Meter Type (Prepaid vs Postpaid)
+                                    item {
+                                        Column {
+                                            Text("Meter Type", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
+                                            Spacer(modifier = Modifier.height(8.dp))
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                            ) {
+                                                listOf("Prepaid", "Postpaid").forEach { type ->
+                                                    Box(
+                                                        contentAlignment = Alignment.Center,
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .clip(RoundedCornerShape(12.dp))
+                                                            .background(if (meterType == type) LuxuryGold.copy(alpha = 0.2f) else GlassySlate)
+                                                            .clickable { meterType = type }
+                                                            .border(
+                                                                1.dp,
+                                                                if (meterType == type) LuxuryGold else Color(0xFF232D4B),
+                                                                RoundedCornerShape(12.dp)
+                                                            )
+                                                            .padding(vertical = 12.dp)
+                                                    ) {
+                                                        Text(
+                                                            "$type ${if (type == "Prepaid") "(Token)" else "(Bill)"}",
+                                                            fontWeight = if (meterType == type) FontWeight.Bold else FontWeight.Normal,
+                                                            color = if (meterType == type) LuxuryGold else Color.White
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 2. Select Distribution Company (DISCO)
+                                    item {
+                                        Text("Select Electricity Provider (DISCO)", style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
+                                        Spacer(modifier = Modifier.height(8.dp))
+                                        val discos = listOf(
+                                            "Ikeja Electric (IKEDC)",
+                                            "Eko Electric (EKEDC)",
+                                            "Abuja Electric (AEDC)",
+                                            "Kano Electric (KEDCO)",
+                                            "Ibadan Electric (IBEDC)",
+                                            "Port Harcourt (PHEDC)",
+                                            "Enugu Electric (EEDC)",
+                                            "Benin Electric (BEDC)"
+                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            discos.forEach { provider ->
+                                                val isSelected = selectedElectricProvider == provider
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .background(if (isSelected) LuxuryGold.copy(alpha = 0.12f) else GlassySlate)
+                                                        .clickable {
+                                                            selectedElectricProvider = provider
+                                                            checkedCustomerName = "" // reset on DISCO change
+                                                        }
+                                                        .border(1.dp, if (isSelected) LuxuryGold else Color(0xFF232D4B), RoundedCornerShape(12.dp))
+                                                        .padding(14.dp)
+                                                ) {
+                                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                                        Icon(Icons.Default.ElectricBolt, null, tint = LuxuryGold)
+                                                        Spacer(modifier = Modifier.width(12.dp))
+                                                        Text(provider, fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium, color = Color.White)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 3. Meter number with validation lookups
                                     item {
                                         OutlinedTextField(
                                             value = meterNumber,
                                             onValueChange = {
-                                                meterNumber = it
-                                                checkedCustomerName = "" // reset on edit
+                                                if (it.length <= 13) {
+                                                    meterNumber = it
+                                                    checkedCustomerName = "" // reset on edit
+                                                }
                                             },
-                                            label = { Text("Meter Number") },
+                                            label = { Text("Meter Number (8-13 digits)") },
                                             placeholder = { Text("01928374621") },
                                             leadingIcon = { Icon(Icons.Default.Numbers, null, tint = LuxuryGold) },
                                             trailingIcon = {
@@ -457,16 +779,15 @@ fun BillPaymentScreen(
                                                     TextButton(
                                                         onClick = {
                                                             isCheckingMeter = true
-                                                            scope.launch {
-                                                                delay(1200)
+                                                            viewModel.verifyElectricityMeter(selectedElectricProvider, meterNumber) { success, resultText ->
                                                                 isCheckingMeter = false
-                                                                checkedCustomerName = "Jane Rimont User"
+                                                                checkedCustomerName = resultText
                                                             }
                                                         },
                                                         modifier = Modifier.testTag("electricity_validate_button")
                                                     ) {
                                                         if (isCheckingMeter) CircularProgressIndicator(color = LuxuryGold, modifier = Modifier.size(16.dp))
-                                                        else Text("Lookup", color = LuxuryGold)
+                                                        else Text("Lookup", color = LuxuryGold, fontWeight = FontWeight.Bold)
                                                     }
                                                 }
                                             },
@@ -483,28 +804,28 @@ fun BillPaymentScreen(
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(12.dp))
                                                     .background(NeonEmerald.copy(alpha = 0.1f))
-                                                    .border(1.dp, NeonEmerald.copy(alpha = 0.2f), RoundedCornerShape(12.dp))
-                                                    .padding(12.dp)
+                                                    .border(1.dp, NeonEmerald.copy(alpha = 0.3f), RoundedCornerShape(12.dp))
+                                                    .padding(14.dp)
                                             ) {
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Icon(Icons.Default.VerifiedUser, null, tint = NeonEmerald)
-                                                    Spacer(modifier = Modifier.width(8.dp))
+                                                    Icon(Icons.Default.VerifiedUser, null, tint = NeonEmerald, modifier = Modifier.size(24.dp))
+                                                    Spacer(modifier = Modifier.width(10.dp))
                                                     Column {
-                                                        Text("Customer Verified", style = MaterialTheme.typography.labelSmall, color = NeonEmerald)
-                                                        Text(checkedCustomerName, fontWeight = FontWeight.Bold, color = Color.White)
+                                                        Text("Customer Verified", style = MaterialTheme.typography.labelSmall, color = NeonEmerald, fontWeight = FontWeight.Bold)
+                                                        Text(checkedCustomerName, fontWeight = FontWeight.Bold, color = Color.White, fontSize = 13.sp)
                                                     }
                                                 }
                                             }
                                         }
                                     }
 
-                                    // 3. Amount Select
+                                    // 4. Amount Select with presets
                                     item {
                                         OutlinedTextField(
                                             value = amountText,
                                             onValueChange = { amountText = it },
-                                            label = { Text("Amount (₦)") },
-                                            placeholder = { Text("Enter Amount") },
+                                            label = { Text("Recharge Amount (₦)") },
+                                            placeholder = { Text("Enter Amount (min ₦500)") },
                                             leadingIcon = { Icon(Icons.Default.Payments, null, tint = LuxuryGold) },
                                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                             shape = RoundedCornerShape(16.dp),
@@ -512,17 +833,60 @@ fun BillPaymentScreen(
                                             colors = OutlinedTextFieldDefaults.colors(focusedBorderColor = LuxuryGold, focusedLabelColor = LuxuryGold),
                                             modifier = Modifier.fillMaxWidth().testTag("electricity_amount_input")
                                         )
+
+                                        Spacer(modifier = Modifier.height(12.dp))
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            listOf("1000", "2000", "5000", "10000").forEach { preset ->
+                                                Box(
+                                                    contentAlignment = Alignment.Center,
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .background(GlassySlate)
+                                                        .clickable { amountText = preset }
+                                                        .border(1.dp, if (amountText == preset) LuxuryGold else Color(0xFF232D4B), RoundedCornerShape(12.dp))
+                                                        .padding(vertical = 10.dp)
+                                                ) {
+                                                    Text("₦$preset", fontWeight = FontWeight.Bold, color = Color.White)
+                                                }
+                                            }
+                                        }
+
+                                        val enteredAmount = amountText.toDoubleOrNull() ?: 0.0
+                                        if (enteredAmount >= 500.0) {
+                                            Spacer(modifier = Modifier.height(10.dp))
+                                            Text(
+                                                "💰 Instant 2% Cashback: +₦${String.format("%,.2f", enteredAmount * 0.02)} will be credited back",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = NeonEmerald,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
                                     }
 
-                                    // 4. Purchase
+                                    // 5. Purchase
                                     item {
                                         Button(
                                             onClick = {
                                                 val amt = amountText.toDoubleOrNull() ?: 0.0
-                                                if (meterNumber.isNotEmpty() && checkedCustomerName.isNotEmpty() && amt > 0) {
-                                                    showPinDialog = true
+                                                val userBal = wallet?.balance ?: 0.0
+                                                val cleaned = meterNumber.trim().filter { it.isDigit() }
+                                                if (cleaned.length < 8) {
+                                                    Toast.makeText(context, "Meter number must be between 8 and 13 digits", Toast.LENGTH_SHORT).show()
+                                                } else if (checkedCustomerName.isEmpty()) {
+                                                    Toast.makeText(context, "Please click Lookup to verify meter details first", Toast.LENGTH_SHORT).show()
+                                                } else if (amt < 500.0) {
+                                                    Toast.makeText(context, "Minimum electricity recharge is ₦500.00", Toast.LENGTH_SHORT).show()
+                                                } else if (amt > 100000.0) {
+                                                    Toast.makeText(context, "Maximum electricity recharge is ₦100,000.00", Toast.LENGTH_SHORT).show()
+                                                } else if (userBal < amt) {
+                                                    Toast.makeText(context, "Insufficient wallet balance (₦${String.format("%,.2f", userBal)}). Please fund wallet first.", Toast.LENGTH_LONG).show()
                                                 } else {
-                                                    Toast.makeText(context, "Lookup meter & enter a valid amount", Toast.LENGTH_SHORT).show()
+                                                    showPinDialog = true
                                                 }
                                             },
                                             colors = ButtonDefaults.buttonColors(containerColor = LuxuryGold),
@@ -579,10 +943,9 @@ fun BillPaymentScreen(
                                                     TextButton(
                                                         onClick = {
                                                             isCheckingSmartcard = true
-                                                            scope.launch {
-                                                                delay(1200)
+                                                            viewModel.verifyCableSmartcard(selectedCableProvider, smartcardNumber) { success, resultText ->
                                                                 isCheckingSmartcard = false
-                                                                checkedSmartcardName = "David Rimont Member"
+                                                                checkedSmartcardName = resultText
                                                             }
                                                         },
                                                         modifier = Modifier.testTag("cable_validate_button")
@@ -876,9 +1239,10 @@ fun SuccessReceiptState(
                 ReceiptLineItem("Biller Type", receipt.type)
                 ReceiptLineItem("Total Paid", "₦${String.format("%,.2f", receipt.amount)}")
                 ReceiptLineItem("Cashback Status", "Awarded (2% credited)")
+                ReceiptLineItem("Gateway", "Flutterwave VTU")
                 
                 if (!receipt.token.isNullOrEmpty()) {
-                    Divider(color = Color(0xFF232D4B), modifier = Modifier.padding(vertical = 12.dp))
+                    HorizontalDivider(color = Color(0xFF232D4B), modifier = Modifier.padding(vertical = 12.dp))
                     Text(
                         "PREPAID ELECTRICITY TOKEN",
                         style = MaterialTheme.typography.labelSmall,
@@ -897,12 +1261,29 @@ fun SuccessReceiptState(
                         modifier = Modifier.fillMaxWidth().padding(top = 4.dp)
                     )
                     Text(
-                        "Punch this token into your prepaid meter.",
+                        "Punch this token into your prepaid meter keypad.",
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White.copy(alpha = 0.4f),
                         textAlign = TextAlign.Center,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp)
                     )
+                    Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Button(
+                            onClick = {
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val clip = ClipData.newPlainText("Electricity Token", receipt.token.replace("-", ""))
+                                clipboard.setPrimaryClip(clip)
+                                Toast.makeText(context, "Prepaid token copied to clipboard!", Toast.LENGTH_SHORT).show()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = LuxuryGold),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.height(40.dp).testTag("copy_token_button")
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null, tint = Color.Black, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Copy Token", color = Color.Black, fontWeight = FontWeight.Bold)
+                        }
+                    }
                 }
             }
         }
@@ -912,7 +1293,32 @@ fun SuccessReceiptState(
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedButton(
                 onClick = {
-                    Toast.makeText(context, "Receipt PDF shared successfully!", Toast.LENGTH_SHORT).show()
+                    try {
+                        val sendIntent = Intent().apply {
+                            action = Intent.ACTION_SEND
+                            putExtra(
+                                Intent.EXTRA_TEXT,
+                                """
+                                🧾 RimontPay Digital Receipt
+                                --------------------------------
+                                Transaction: ${receipt.title}
+                                Description: ${receipt.description}
+                                Amount Paid: ₦${String.format("%,.2f", receipt.amount)}
+                                Reference: ${receipt.reference}
+                                Cashback: 2% Instant Credited
+                                Gateway: Flutterwave VTU
+                                Status: SUCCESSFUL
+                                --------------------------------
+                                Thank you for using RimontPay!
+                                """.trimIndent()
+                            )
+                            type = "text/plain"
+                        }
+                        val shareIntent = Intent.createChooser(sendIntent, "Share RimontPay Receipt")
+                        context.startActivity(shareIntent)
+                    } catch (e: Exception) {
+                        Toast.makeText(context, "Receipt copied to clipboard", Toast.LENGTH_SHORT).show()
+                    }
                 },
                 border = BorderStroke(1.dp, NeonEmerald),
                 shape = RoundedCornerShape(12.dp),

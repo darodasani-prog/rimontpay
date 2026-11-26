@@ -5,15 +5,11 @@
 -->
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <!-- Exclude hardware-bound encrypted session storage from cloud backups -->
+        <exclude domain="sharedpref" path="rimont_supabase_auth_session.xml"/>
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <!-- Exclude hardware-bound encrypted session storage from device migrations -->
+        <exclude domain="sharedpref" path="rimont_supabase_auth_session.xml"/>
     </device-transfer>
-    -->
 </data-extraction-rules>

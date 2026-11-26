@@ -51,6 +51,7 @@ fun ProfileScreen(
     val scope = rememberCoroutineScope()
     val userProfile by viewModel.userProfile.collectAsState()
     val isDarkTheme by viewModel.isDarkTheme.collectAsState()
+    val notifPrefs by viewModel.notificationPreferences.collectAsState()
 
     var showKycDialog by remember { mutableStateOf(false) }
     var showChatDialog by remember { mutableStateOf(false) }
@@ -223,13 +224,57 @@ fun ProfileScreen(
                             checked = userProfile?.isBiometricsEnabled ?: false,
                             onCheckedChange = { viewModel.setBiometricsEnabled(it) }
                         )
-                        Divider(color = Color(0xFF232D4B))
+                        HorizontalDivider(color = Color(0xFF232D4B))
                         SettingsToggleRow(
-                            label = "Push Security Alerts",
-                            subtitle = "Get notified on credit/debit receipts",
+                            label = "Push Notifications",
+                            subtitle = "Real-time pop-up alerts on this device",
                             icon = Icons.Default.NotificationsActive,
-                            checked = true,
-                            onCheckedChange = { Toast.makeText(context, "Alert settings updated!", Toast.LENGTH_SHORT).show() }
+                            checked = notifPrefs?.pushEnabled ?: true,
+                            onCheckedChange = { isChecked ->
+                                notifPrefs?.let {
+                                    viewModel.updateNotificationPreferences(it.copy(pushEnabled = isChecked))
+                                    Toast.makeText(context, if (isChecked) "Push alerts enabled" else "Push alerts disabled", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
+                        HorizontalDivider(color = Color(0xFF232D4B))
+                        SettingsToggleRow(
+                            label = "Critical SMS Debit Alerts",
+                            subtitle = "Immediate SMS format alerts for payments",
+                            icon = Icons.Default.Sms,
+                            checked = notifPrefs?.smsAlertsEnabled ?: true,
+                            onCheckedChange = { isChecked ->
+                                notifPrefs?.let {
+                                    viewModel.updateNotificationPreferences(it.copy(smsAlertsEnabled = isChecked))
+                                    Toast.makeText(context, if (isChecked) "SMS alerts enabled" else "SMS alerts disabled", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
+                        HorizontalDivider(color = Color(0xFF232D4B))
+                        SettingsToggleRow(
+                            label = "Transactional Email Receipts",
+                            subtitle = "PDF & summary receipts sent to ${userProfile?.email?.ifEmpty { "your email" }}",
+                            icon = Icons.Default.Email,
+                            checked = notifPrefs?.emailAlertsEnabled ?: true,
+                            onCheckedChange = { isChecked ->
+                                notifPrefs?.let {
+                                    viewModel.updateNotificationPreferences(it.copy(emailAlertsEnabled = isChecked))
+                                    Toast.makeText(context, if (isChecked) "Email alerts enabled" else "Email alerts disabled", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        )
+                        HorizontalDivider(color = Color(0xFF232D4B))
+                        SettingsToggleRow(
+                            label = "Instant Cashback Alerts",
+                            subtitle = "Notify when 2% instant rewards are credited",
+                            icon = Icons.Default.Stars,
+                            checked = notifPrefs?.cashbackAlertsEnabled ?: true,
+                            onCheckedChange = { isChecked ->
+                                notifPrefs?.let {
+                                    viewModel.updateNotificationPreferences(it.copy(cashbackAlertsEnabled = isChecked))
+                                    Toast.makeText(context, "Cashback alerts updated", Toast.LENGTH_SHORT).show()
+                                }
+                            }
                         )
                     }
                 }
@@ -253,6 +298,55 @@ fun ProfileScreen(
                             checked = isDarkTheme,
                             onCheckedChange = { viewModel.toggleTheme() }
                         )
+                        Divider(color = Color(0xFF232D4B))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    viewModel.resetWalletBalance()
+                                    Toast.makeText(context, "Wallet reset to ₦0.00. Ready for real transactions.", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 20.dp, vertical = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(VividCrimson.copy(alpha = 0.15f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        tint = VividCrimson,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(14.dp))
+                                Column {
+                                    Text(
+                                        "Reset Wallet Balance",
+                                        fontWeight = FontWeight.Bold,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = Color.White
+                                    )
+                                    Text(
+                                        "Clear simulated balance back to ₦0.00",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.6f)
+                                    )
+                                }
+                            }
+                            Text(
+                                "₦0.00",
+                                fontWeight = FontWeight.Bold,
+                                color = VividCrimson,
+                                style = MaterialTheme.typography.labelMedium
+                            )
+                        }
                     }
                 }
 
@@ -398,12 +492,14 @@ fun ProfileScreen(
                         onClick = {
                             if (bvnInput.length == 11 && ninInput.length == 11) {
                                 isVerifyingKyc = true
-                                scope.launch {
-                                    delay(1500)
+                                viewModel.verifyKyc(bvnInput, ninInput) { success, accDetails ->
                                     isVerifyingKyc = false
-                                    viewModel.verifyKyc(bvnInput, ninInput)
                                     showKycDialog = false
-                                    Toast.makeText(context, "KYC verified successfully! Daily limits upgraded.", Toast.LENGTH_LONG).show()
+                                    if (success) {
+                                        Toast.makeText(context, "KYC verified! Virtual Account created: $accDetails", Toast.LENGTH_LONG).show()
+                                    } else {
+                                        Toast.makeText(context, "KYC verified successfully! Daily limits upgraded.", Toast.LENGTH_LONG).show()
+                                    }
                                 }
                             }
                         },

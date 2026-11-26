@@ -7,36 +7,32 @@ RimontPay is a highly polished, production-grade Android consumer financial wall
 ## 🚀 Key Features (Phase 0 & Phase 1)
 
 1. **Production-Grade Secure Authentication**:
-   - **Multi-Step Onboarding**: Sleek sliding-animated UI managing phone registration, OTP validation, user profile setup (Name, Email, 4-Digit Security PIN), and optional biometric enrollment.
-   - **Local Cryptographically Signed JWTs**: Fully stateful session token issuance signed with custom, server-verifiable `HMAC-SHA256` keys. Expiration verification (1 hour access / 30 days refresh) is strictly enforced.
-   - **Hardware-Backed AES/GCM Storage**: Tokens are wrapped using standard AES-GCM algorithms before being saved to SQLite. Keys are kept securely inside the hardware-backed `AndroidKeyStore`.
-2. **Flexible SMS Delivery Framework**:
-   - Out-of-the-box support for **Twilio SMS Gateway** for real phone OTP dispatch.
-   - Robust, offline-capable **Sandbox degradation fallback** which seamlessly allows developers to build, test, and render screen layouts without calling external networks or burning carrier credits.
+   - **Multi-Step Onboarding**: Sleek sliding-animated UI managing Supabase phone OTP registration/verification, user profile setup, and optional biometric enrollment.
+   - **Server-Verified Supabase Sessions**: Authentication tokens (access & refresh JWTs) are issued and verified exclusively by Supabase Auth—no client-side JWT signing secrets or local OTP generation exist in the app.
+   - **Hardware-Backed AES/GCM Storage**: Active Supabase session payloads are encrypted with AES-256-GCM using keys wrapped inside the hardware-backed `AndroidKeyStore`.
+2. **Supabase Phone & Email OTP Delivery**:
+   - Phone OTP verification is dispatched and verified server-side by Supabase Auth (`signInWith(OTP)` / `verifyPhoneOtp`), followed by invoking the `update_phone_number_verified()` RPC so `public.customer_profiles` records the server-confirmed phone number from `auth.users`.
 3. **Reactive MVVM Clean Architecture**:
    - Unidirectional state flow with `StateFlow` and Jetpack ViewModels.
-   - Compile-time checked **Room SQLite Database** for fast, reliable, SQL-injection-safe local persistence.
-   - Fully pre-seeded local catalog database featuring mock plans for Airtime, Data, and Cable TV packages to offer a high-fidelity visual experience immediately.
+   - Compile-time checked **Room SQLite Database** for local caching and device-global catalogs.
+   - Pre-seeded local catalog database featuring plans for Airtime, Data, and Cable TV packages.
 
 ---
 
 ## 🛠️ Configuration & Secrets Management
 
-API keys and secrets are loaded securely from environmental files. To get started, configure your local environment using the `.env` template:
+API keys and configuration are loaded securely from environmental files or the AI Studio Secrets panel. To get started, configure your local environment using the `.env.example` template:
 
 1. **Verify or create the `.env` file** at the project root:
    ```env
-   # Twilio REST Credentials for Real OTP SMS Delivery
-   TWILIO_ACCOUNT_SID=your_twilio_account_sid_here
-   TWILIO_AUTH_TOKEN=your_twilio_auth_token_here
-   TWILIO_SENDER_NUMBER=+your_twilio_sender_number_here
-
-   # Cryptographic local signature key for signing standard JWTs
-   JWT_SECRET=your_32_character_hex_secret_key_here
+   # Supabase Project Configuration (publishable anon key only)
+   SUPABASE_URL=https://your-project-ref.supabase.co
+   SUPABASE_ANON_KEY=your_supabase_publishable_anon_key_here
    ```
+   *(Phone SMS delivery and JWT signing keys are managed strictly server-side in Supabase Auth—never supply Twilio secrets or `JWT_SECRET` to the Android client.)*
 
 2. **Secrets Gradle Integration**:
-   The project is pre-configured with the Google Secrets Gradle Plugin. These variables are compiled directly into the application's secure `BuildConfig` object and can be accessed dynamically via `BuildConfig.JWT_SECRET` etc., protecting them from exposure.
+   The project uses the Google Secrets Gradle Plugin and explicit build-time resolution for `BuildConfig.SUPABASE_URL` and `BuildConfig.SUPABASE_ANON_KEY`. Private server credentials and signing keys remain isolated on the backend.
 
 ---
 

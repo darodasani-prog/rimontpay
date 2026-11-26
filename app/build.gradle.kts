@@ -1,8 +1,37 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Properties
+import java.io.FileInputStream
+import java.io.File
+
+fun readKeyFromFallback(rootDir: File, keyName: String): String {
+  val candidates = listOf(
+    File(rootDir, ".env"),
+    File(rootDir, "app/.env"),
+    File(".env"),
+    File("app/.env"),
+    File(rootDir, ".env.example")
+  )
+  for (target in candidates) {
+    if (target.exists()) {
+      val props = Properties()
+      try {
+        FileInputStream(target).use { stream ->
+          props.load(stream)
+          val value = props.getProperty(keyName)
+          if (!value.isNullOrBlank()) {
+            return value
+          }
+        }
+      } catch (_: Exception) {}
+    }
+  }
+  return ""
+}
 
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.kotlin.compose)
+  alias(libs.plugins.kotlin.serialization)
   alias(libs.plugins.google.devtools.ksp)
   alias(libs.plugins.roborazzi)
   alias(libs.plugins.secrets)
@@ -21,6 +50,29 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    // Resolve Supabase publishable key directly from build environment with fallback to properties files
+    val envKey = System.getenv("SUPABASE_ANON_KEY")
+    val resolvedSupabaseKey = if (!envKey.isNullOrBlank()) {
+      envKey
+    } else {
+      readKeyFromFallback(rootDir, "SUPABASE_ANON_KEY")
+    }.trim().removeSurrounding("\"")
+
+    val envUrl = System.getenv("SUPABASE_URL")
+    val resolvedSupabaseUrl = if (!envUrl.isNullOrBlank()) {
+      envUrl
+    } else {
+      val fallback = readKeyFromFallback(rootDir, "SUPABASE_URL")
+      if (fallback.isNotBlank()) fallback else "https://idslagsjakkuoapejrtx.supabase.co"
+    }.trim().removeSurrounding("\"")
+
+    buildConfigField("String", "SUPABASE_ANON_KEY", "\"$resolvedSupabaseKey\"")
+    buildConfigField("String", "SUPABASE_URL", "\"$resolvedSupabaseUrl\"")
+
+    // Security: Do NOT inject private server credentials into client APK
+    buildConfigField("String", "FLUTTERWAVE_SECRET_KEY", "\"\"")
+    buildConfigField("String", "VTPASS_SECRET_KEY", "\"\"")
   }
 
   signingConfigs {
@@ -57,15 +109,67 @@ android {
     compose = true
     buildConfig = true
   }
-  testOptions { unitTests { isIncludeAndroidResources = true } }
+  sourceSets {
+    getByName("debug").assets.srcDirs("$projectDir/schemas")
+    getByName("test").assets.srcDirs("$projectDir/schemas")
+    getByName("androidTest").assets.srcDirs("$projectDir/schemas")
+  }
+  testOptions {
+    unitTests {
+      isIncludeAndroidResources = true
+      all {
+        it.maxHeapSize = "2048m"
+        it.forkEvery = 1L
+      }
+    }
+  }
+}
+
+ksp {
+  arg("room.schemaLocation", "$projectDir/schemas")
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
 // to match the convention used in Web projects.
-// Cache invalidation trigger: v2
+// Cache invalidation trigger: v3
 secrets {
   propertiesFileName = ".env"
   defaultPropertiesFileName = ".env.example"
+  // Ignore keys handled directly or that contain private server credentials
+  ignoreList.add("SUPABASE_ANON_KEY")
+  ignoreList.add("SUPABASE_URL")
+  ignoreList.add("FLUTTERWAVE_SECRET_KEY")
+  ignoreList.add("VTPASS_SECRET_KEY")
+  ignoreList.add("DATABASE_URL")
+  ignoreList.add("API_BASE_URL")
+  ignoreList.add("ENCRYPTION_KEY_ALIAS")
+  ignoreList.add("FLUTTERWAVE_PUBLIC_KEY")
+  ignoreList.add("FLUTTERWAVE_ENCRYPTION_KEY")
+  ignoreList.add("VTPASS_API_KEY")
+  ignoreList.add("VTPASS_PUBLIC_KEY")
+}
+
+tasks.register("verifySupabasePublishableKey") {
+  description = "Fails build if SUPABASE_ANON_KEY is missing or contains placeholder"
+  doLast {
+    val envKey = System.getenv("SUPABASE_ANON_KEY")
+    val key = if (!envKey.isNullOrBlank()) {
+      envKey
+    } else {
+      readKeyFromFallback(rootDir, "SUPABASE_ANON_KEY")
+    }.trim().removeSurrounding("\"")
+
+    if (key.isBlank() || key.contains("placeholder", ignoreCase = true)) {
+      throw GradleException(
+        "BUILD FAILED: SUPABASE_ANON_KEY is missing or contains a placeholder. " +
+        "Please configure a valid Supabase publishable key in Google AI Studio's Secrets panel."
+      )
+    }
+  }
+}
+
+tasks.named("preBuild") {
+  dependsOn("verifySupabasePublishableKey")
 }
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
@@ -75,6 +179,11 @@ googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.W
 dependencies {
   implementation(platform(libs.androidx.compose.bom))
   implementation(platform(libs.firebase.bom))
+  implementation(platform(libs.supabase.bom))
+  implementation(libs.supabase.auth)
+  implementation(libs.supabase.postgrest)
+  implementation(libs.ktor.client.okhttp)
+  implementation(libs.kotlinx.serialization.json)
   implementation(libs.androidx.biometric)
   // implementation(libs.accompanist.permissions)
   implementation(libs.androidx.activity.compose)
@@ -123,6 +232,7 @@ dependencies {
   testImplementation(libs.junit)
   testImplementation(libs.kotlinx.coroutines.test)
   testImplementation(libs.robolectric)
+  testImplementation(libs.androidx.room.testing)
   testImplementation(libs.roborazzi)
   testImplementation(libs.roborazzi.compose)
   testImplementation(libs.roborazzi.junit.rule)
@@ -131,6 +241,7 @@ dependencies {
   androidTestImplementation(libs.androidx.espresso.core)
   androidTestImplementation(libs.androidx.junit)
   androidTestImplementation(libs.androidx.runner)
+  androidTestImplementation(libs.androidx.room.testing)
   debugImplementation(libs.androidx.compose.ui.test.manifest)
   debugImplementation(libs.androidx.compose.ui.tooling)
   "ksp"(libs.androidx.room.compiler)
