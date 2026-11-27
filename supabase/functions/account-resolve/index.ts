@@ -3,7 +3,7 @@ import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 const FLW_TOKEN_URL =
   "https://idp.flutterwave.com/realms/flutterwave/protocol/openid-connect/token";
 const FLW_SANDBOX_BASE_URL = "https://developersandbox-api.flutterwave.com";
-const FLW_LIVE_BASE_URL = "https://api.flutterwave.com";
+const FLW_LIVE_BASE_URL = "https://f4bexperience.flutterwave.com";
 
 const SANDBOX_BANK_LABELS: Record<string, string> = {
   "044": "Access Bank",

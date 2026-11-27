@@ -8,7 +8,8 @@ function buildCorsHeaders(req: Request): Record<string, string> {
     .filter(Boolean);
 
   const headers: Record<string, string> = {
-    "Access-Control-Allow-Headers": "authorization, content-type, x-client-info, apikey",
+    "Access-Control-Allow-Headers":
+      "authorization, content-type, x-client-info, apikey, x-trace-id, x-idempotency-key",
     "Access-Control-Allow-Methods": "POST, OPTIONS",
   };
 
@@ -37,12 +38,29 @@ function jsonResponse(
 const FLW_TOKEN_URL =
   "https://idp.flutterwave.com/realms/flutterwave/protocol/openid-connect/token";
 const FLW_SANDBOX_BASE_URL = "https://developersandbox-api.flutterwave.com";
-const FLW_LIVE_BASE_URL = "https://api.flutterwave.com";
+const FLW_LIVE_BASE_URL = "https://f4bexperience.flutterwave.com";
 
-function resolveFlwV4BaseUrl(): string {
+function resolveFlwConfig(): { baseUrl: string; isSandbox: boolean } {
   const flwEnv = (Deno.env.get("FLW_ENV") ?? "sandbox").trim().toLowerCase();
   const isLive = flwEnv === "live" || flwEnv === "production" || flwEnv === "prod";
-  return isLive ? FLW_LIVE_BASE_URL : FLW_SANDBOX_BASE_URL;
+  return {
+    baseUrl: isLive ? FLW_LIVE_BASE_URL : FLW_SANDBOX_BASE_URL,
+    isSandbox: !isLive,
+  };
+}
+
+function splitRecipientName(fullName: string): { first: string; last: string } {
+  const parts = fullName.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 0) {
+    return { first: "RimontPay", last: "Recipient" };
+  }
+  if (parts.length === 1) {
+    return { first: parts[0], last: parts[0] };
+  }
+  return {
+    first: parts[0],
+    last: parts.slice(1).join(" "),
+  };
 }
 
 function extractFlutterwaveError(flwData: Record<string, unknown> | null, rawText: string, httpStatus: number): string {
@@ -154,7 +172,8 @@ Deno.serve(async (req: Request) => {
     const flwClientSecret = (Deno.env.get("FLW_CLIENT_SECRET") ?? "").trim();
     const flwSecretKey = (Deno.env.get("FLW_SECRET_KEY") ?? "").trim();
     const useV4 = Boolean(flwClientId && flwClientSecret);
-    const flwV4BaseUrl = resolveFlwV4BaseUrl();
+    const flwConfig = resolveFlwConfig();
+    const flwV4BaseUrl = flwConfig.baseUrl;
     const flwV3BaseUrl = "https://api.flutterwave.com/v3";
     const flwCallbackUrl = (Deno.env.get("FLW_TRANSFER_CALLBACK_URL") ?? `${supabaseUrl.replace(/\/+$/, "")}/functions/v1/flutterwave-webhook`).trim();
 
@@ -455,11 +474,16 @@ Deno.serve(async (req: Request) => {
       if (useV4) {
         const flwAccessToken = await fetchFlutterwaveV4Token(flwClientId, flwClientSecret);
         const traceId = crypto.randomUUID();
+        const safeNarration = (narration || `RimontPay Transfer to ${accountName}`)
+          .trim()
+          .slice(0, 180);
+        const recipientName = splitRecipientName(accountName);
+
         const v4Payload: Record<string, unknown> = {
           action: "instant",
           type: "bank",
           reference,
-          narration: narration || `RimontPay Transfer to ${accountName}`,
+          narration: safeNarration,
           payment_instruction: {
             source_currency: "NGN",
             destination_currency: "NGN",
@@ -468,6 +492,7 @@ Deno.serve(async (req: Request) => {
               applies_to: "source_currency",
             },
             recipient: {
+              name: recipientName,
               bank: {
                 account_number: accountNumber,
                 code: bankCode,
