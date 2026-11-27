@@ -1,0 +1,313 @@
+import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
+
+const FLW_TOKEN_URL =
+  "https://idp.flutterwave.com/realms/flutterwave/protocol/openid-connect/token";
+const FLW_SANDBOX_BASE_URL = "https://developersandbox-api.flutterwave.com";
+const FLW_LIVE_BASE_URL = "https://api.flutterwave.com";
+
+const corsHeaders: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers":
+    "authorization, x-client-info, apikey, content-type, x-trace-id",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
+};
+
+function jsonResponse(
+  status: number,
+  body: Record<string, unknown>,
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...corsHeaders,
+      "Content-Type": "application/json",
+    },
+  });
+}
+
+function resolveFlwBaseUrl(): string {
+  const flwEnv = (Deno.env.get("FLW_ENV") ?? "sandbox").trim().toLowerCase();
+  const isLive = flwEnv === "live" || flwEnv === "production" || flwEnv === "prod";
+  return isLive ? FLW_LIVE_BASE_URL : FLW_SANDBOX_BASE_URL;
+}
+
+function extractFlutterwaveError(
+  flwData: Record<string, unknown> | null,
+  rawText: string,
+  httpStatus: number,
+): string {
+  if (flwData) {
+    const nestedError = flwData.error && typeof flwData.error === "object"
+      ? (flwData.error as Record<string, unknown>)
+      : null;
+    const nestedData = flwData.data && typeof flwData.data === "object"
+      ? (flwData.data as Record<string, unknown>)
+      : null;
+
+    if (Array.isArray(nestedError?.validation_errors) && nestedError.validation_errors.length > 0) {
+      const firstValidation = nestedError.validation_errors[0] as Record<string, unknown>;
+      if (typeof firstValidation?.message === "string" && firstValidation.message.trim()) {
+        return firstValidation.message.trim();
+      }
+    }
+
+    const candidates = [
+      nestedError?.message,
+      flwData.error_description,
+      flwData.message,
+      typeof flwData.error === "string" ? flwData.error : null,
+      nestedData?.message,
+    ];
+
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && candidate.trim().length > 0) {
+        return candidate.trim();
+      }
+    }
+  }
+
+  const trimmed = rawText.trim();
+  if (trimmed.length > 0 && trimmed.length <= 280) {
+    return trimmed;
+  }
+  return `Flutterwave account resolution failed (HTTP ${httpStatus}).`;
+}
+
+async function fetchFlutterwaveAccessToken(
+  clientId: string,
+  clientSecret: string,
+): Promise<string> {
+  const formBody = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    grant_type: "client_credentials",
+  });
+
+  const tokenRes = await fetch(FLW_TOKEN_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Accept": "application/json",
+    },
+    body: formBody.toString(),
+  });
+
+  const rawTokenText = await tokenRes.text();
+  let tokenJson: Record<string, unknown> | null = null;
+  try {
+    tokenJson = rawTokenText ? (JSON.parse(rawTokenText) as Record<string, unknown>) : null;
+  } catch {
+    tokenJson = null;
+  }
+
+  if (!tokenRes.ok) {
+    const detail = extractFlutterwaveError(tokenJson, rawTokenText, tokenRes.status);
+    throw new Error(`Flutterwave OAuth2 authentication failed: ${detail}`);
+  }
+
+  const accessToken = typeof tokenJson?.access_token === "string"
+    ? tokenJson.access_token.trim()
+    : "";
+
+  if (!accessToken) {
+    throw new Error("Flutterwave OAuth2 response did not include an access_token.");
+  }
+
+  return accessToken;
+}
+
+function pickNonEmptyString(
+  sources: Array<Record<string, unknown> | null>,
+  keys: string[],
+): string {
+  for (const obj of sources) {
+    if (!obj) continue;
+    for (const key of keys) {
+      const value = obj[key];
+      if (typeof value === "string" && value.trim().length > 0) {
+        return value.trim();
+      }
+    }
+  }
+  return "";
+}
+
+Deno.serve(async (req: Request) => {
+  if (req.method === "OPTIONS") {
+    return new Response("ok", { status: 200, headers: corsHeaders });
+  }
+
+  if (req.method !== "POST") {
+    return jsonResponse(405, {
+      status: "error",
+      error: "Method not allowed. Use POST.",
+    });
+  }
+
+  try {
+    // 1. Verify Supabase authenticated caller
+    const authHeader = req.headers.get("Authorization");
+    if (!authHeader?.startsWith("Bearer ")) {
+      return jsonResponse(401, {
+        status: "error",
+        error: "Unauthorized: Missing bearer token.",
+      });
+    }
+
+    const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
+    const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
+    if (!supabaseUrl || !supabaseAnonKey) {
+      return jsonResponse(500, {
+        status: "error",
+        error: "Supabase server environment variables are not configured.",
+      });
+    }
+
+    const supabase = createClient(supabaseUrl, supabaseAnonKey, {
+      global: { headers: { Authorization: authHeader } },
+    });
+    const { data: userData, error: userErr } = await supabase.auth.getUser();
+    if (userErr || !userData?.user) {
+      return jsonResponse(401, {
+        status: "error",
+        error: "Invalid or expired session token. Please sign in again.",
+      });
+    }
+
+    // 2. Parse and validate request payload
+    let body: Record<string, unknown>;
+    try {
+      body = (await req.json()) as Record<string, unknown>;
+    } catch {
+      return jsonResponse(400, {
+        status: "error",
+        error: "Invalid JSON request body.",
+      });
+    }
+
+    const nestedAccount = body?.account && typeof body.account === "object"
+      ? (body.account as Record<string, unknown>)
+      : null;
+
+    const bankCode = String(
+      body?.bank_code ?? body?.account_bank ?? nestedAccount?.code ?? "",
+    ).trim();
+    const accountNumber = String(
+      body?.account_number ?? nestedAccount?.number ?? "",
+    ).trim();
+
+    if (!bankCode) {
+      return jsonResponse(400, {
+        status: "error",
+        error: "bank_code is required.",
+      });
+    }
+    if (!/^\d{10}$/.test(accountNumber)) {
+      return jsonResponse(400, {
+        status: "error",
+        error: "account_number must be a valid 10-digit NUBAN.",
+      });
+    }
+
+    // 3. Validate Flutterwave v4 OAuth2 secrets
+    const flwClientId = (Deno.env.get("FLW_CLIENT_ID") ?? "").trim();
+    const flwClientSecret = (Deno.env.get("FLW_CLIENT_SECRET") ?? "").trim();
+    if (!flwClientId || !flwClientSecret) {
+      return jsonResponse(503, {
+        status: "error",
+        error: "Flutterwave v4 credentials (FLW_CLIENT_ID / FLW_CLIENT_SECRET) are not configured.",
+      });
+    }
+
+    // 4. Obtain Flutterwave v4 OAuth2 Bearer token
+    let flwAccessToken: string;
+    try {
+      flwAccessToken = await fetchFlutterwaveAccessToken(flwClientId, flwClientSecret);
+    } catch (authErr) {
+      return jsonResponse(502, {
+        status: "error",
+        error: authErr instanceof Error ? authErr.message : String(authErr),
+      });
+    }
+
+    // 5. Call Flutterwave v4 POST /banks/account-resolve
+    const flwBaseUrl = resolveFlwBaseUrl();
+    const traceId = (req.headers.get("X-Trace-Id") ?? "").trim() || crypto.randomUUID();
+
+    const flwRes = await fetch(`${flwBaseUrl}/banks/account-resolve`, {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${flwAccessToken}`,
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "X-Trace-Id": traceId,
+      },
+      body: JSON.stringify({
+        account: {
+          code: bankCode,
+          number: accountNumber,
+        },
+      }),
+    });
+
+    const rawFlwText = await flwRes.text();
+    let flwData: Record<string, unknown> | null = null;
+    try {
+      flwData = rawFlwText ? (JSON.parse(rawFlwText) as Record<string, unknown>) : null;
+    } catch {
+      flwData = null;
+    }
+
+    if (!flwRes.ok) {
+      const errorMsg = extractFlutterwaveError(flwData, rawFlwText, flwRes.status);
+      return jsonResponse(flwRes.status >= 400 && flwRes.status < 500 ? 400 : 502, {
+        status: "error",
+        error: errorMsg,
+        trace_id: traceId,
+      });
+    }
+
+    const dataObj = flwData?.data && typeof flwData.data === "object"
+      ? (flwData.data as Record<string, unknown>)
+      : null;
+    const dataAccountObj = dataObj?.account && typeof dataObj.account === "object"
+      ? (dataObj.account as Record<string, unknown>)
+      : null;
+
+    const resolvedName = pickNonEmptyString(
+      [dataObj, dataAccountObj, flwData],
+      ["account_name", "accountName", "name", "account_holder_name"],
+    );
+    const resolvedNumber = pickNonEmptyString(
+      [dataObj, dataAccountObj, flwData],
+      ["account_number", "accountNumber", "number"],
+    ) || accountNumber;
+    const resolvedBankCode = pickNonEmptyString(
+      [dataObj, dataAccountObj, flwData],
+      ["bank_code", "bankCode", "code"],
+    ) || bankCode;
+
+    if (!resolvedName) {
+      return jsonResponse(404, {
+        status: "error",
+        error: extractFlutterwaveError(
+          flwData,
+          "Account name could not be resolved for the supplied bank and account number.",
+          flwRes.status,
+        ),
+        trace_id: traceId,
+      });
+    }
+
+    return jsonResponse(200, {
+      account_name: resolvedName,
+      account_number: resolvedNumber,
+      bank_code: resolvedBankCode,
+    });
+  } catch (err) {
+    return jsonResponse(500, {
+      status: "error",
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+});
