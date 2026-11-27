@@ -13,6 +13,10 @@ import com.example.data.repository.BankWithdrawalResponse
 import com.example.data.repository.DataPlanVariation
 import com.example.data.repository.FlutterwaveCheckoutSession
 import com.example.data.repository.ISupabaseAuthRepository
+import com.example.data.repository.NIGERIAN_CBN_BANKS
+import com.example.data.repository.NigerianBankOption
+import com.example.data.repository.P2pRecipientDto
+import com.example.data.repository.PasskeyOptionsResult
 import com.example.data.repository.RimontRepository
 import com.example.data.repository.SupabaseAuthErrorCode
 import com.example.data.repository.SupabaseAuthRepository
@@ -29,7 +33,14 @@ import com.example.data.Wallet
 import com.example.data.network.FlutterwavePaymentData
 import com.example.data.network.RimontSupabaseClient
 import com.example.security.KeyStoreHelper
+import com.example.security.PasskeyPromptResult
+import com.example.security.session.RecentP2pRecipient
+import com.example.security.session.RecentRecipientsStore
+import com.example.security.session.SavedAccountProfile
+import com.example.security.session.SavedAccountStore
+import com.example.security.session.SecurityPreferencesStore
 import com.example.util.NotificationHelper
+import com.example.util.P2pIdentifierUtils
 import io.github.jan.supabase.auth.auth
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -54,6 +65,9 @@ class RimontViewModel @JvmOverloads constructor(
     private val database = AppDatabase.getDatabase(application, viewModelScope)
     private val repository = RimontRepository(database)
     private val supabaseLedgerRepository = SupabaseLedgerRepository(database)
+    private val savedAccountStore = SavedAccountStore(application)
+    private val securityPreferencesStore = SecurityPreferencesStore(application)
+    private val recentRecipientsStore = RecentRecipientsStore(application)
 
     // Mutex to guard against concurrent or duplicate authentication submissions
     private val authMutex = Mutex()
@@ -63,6 +77,7 @@ class RimontViewModel @JvmOverloads constructor(
     private val bankWithdrawalMutex = Mutex()
     private val airtimeMutex = Mutex()
     private val vtuCheckoutMutex = Mutex()
+    private val pinMutationMutex = Mutex()
     private var pendingP2pTransferSignature: String? = null
     private var pendingP2pIdempotencyKey: String? = null
 
@@ -124,115 +139,78 @@ class RimontViewModel @JvmOverloads constructor(
     private val _virtualAccountState = MutableStateFlow<VirtualAccountState>(VirtualAccountState.Idle)
     val virtualAccountState: StateFlow<VirtualAccountState> = _virtualAccountState.asStateFlow()
 
+    private val _passkeyRegistrationState = MutableStateFlow<PasskeyRegistrationState>(PasskeyRegistrationState.Idle)
+    val passkeyRegistrationState: StateFlow<PasskeyRegistrationState> = _passkeyRegistrationState.asStateFlow()
+
+    // OPay-style Session Lock & Quick Re-Login state
+    private val _savedAccount = MutableStateFlow<SavedAccountProfile?>(savedAccountStore.getSavedAccount())
+    val savedAccount: StateFlow<SavedAccountProfile?> = _savedAccount.asStateFlow()
+
+    private val _isSessionLocked = MutableStateFlow(false)
+    val isSessionLocked: StateFlow<Boolean> = _isSessionLocked.asStateFlow()
+
+    private val _isUnlocking = MutableStateFlow(false)
+    val isUnlocking: StateFlow<Boolean> = _isUnlocking.asStateFlow()
+
+    private val _lockScreenError = MutableStateFlow<String?>(null)
+    val lockScreenError: StateFlow<String?> = _lockScreenError.asStateFlow()
+
+    val hasActiveOrRefreshableSession: Boolean
+        get() = isSupabaseAuthenticated || supabaseAuthRepository.getCurrentSession() != null
+
     private var vtuPollingJob: kotlinx.coroutines.Job? = null
     private var fetchPlansJob: kotlinx.coroutines.Job? = null
+    private var fetchBanksJob: kotlinx.coroutines.Job? = null
+    private var bankResolveJob: kotlinx.coroutines.Job? = null
+    private var p2pResolveJob: kotlinx.coroutines.Job? = null
 
-    init {
-        checkExistingSession()
-        purgeFakeInitialBalance()
-        viewModelScope.launch {
-            repository.ensureBillerPlansSeeded()
-        }
-        viewModelScope.launch {
-            var lastSyncedUserId: String? = null
-            var syncJob: kotlinx.coroutines.Job? = null
-            authState.collect { state ->
-                val session = (state as? AuthState.Authenticated)?.supabaseSession
-                repository.currentUserId = session?.userId
-                if (session != null && session.userId.isNotBlank()) {
-                    if (session.userId != lastSyncedUserId) {
-                        lastSyncedUserId = session.userId
-                        syncJob?.cancel()
-                        syncJob = launch {
-                            supabaseLedgerRepository.syncAccountFromCloud(session)
-                            loadVtuOrders()
-                        }
-                    }
-                } else {
-                    lastSyncedUserId = null
-                    syncJob?.cancel()
-                    syncJob = null
-                    vtuPollingJob?.cancel()
-                    vtuPollingJob = null
-                    _vtuOrders.value = emptyList()
-                    _vtuCheckoutState.value = VtuCheckoutState.Idle
-                    _dataPlans.value = emptyList()
-                    _virtualAccountState.value = VirtualAccountState.Idle
-                }
-            }
-        }
+    private val bankDirectoryPrefs by lazy {
+        getApplication<Application>().getSharedPreferences("rimont_nigerian_banks_cache", android.content.Context.MODE_PRIVATE)
     }
 
-    fun refreshAuthoritativeWallet() {
-        val session = currentSupabaseSession ?: return
-        viewModelScope.launch {
-            supabaseLedgerRepository.syncAccountFromCloud(session)
-            loadVtuOrders()
-        }
-    }
+    private val _nigerianBanks = MutableStateFlow<List<NigerianBankOption>>(loadCachedBanksOrFallback())
+    val nigerianBanks: StateFlow<List<NigerianBankOption>> = _nigerianBanks.asStateFlow()
 
-    // Ensures any legacy pre-populated fake balance and transactions are cleared to 0.0 NGN
-    private fun purgeFakeInitialBalance() {
-        viewModelScope.launch {
-            val uid = repository.currentUserId
-            if (uid != null && uid != com.example.data.LEGACY_USER_ID) {
-                val w = repository.getWalletSnapshot(uid)
-                if (w != null && w.balance == 25000.0) {
-                    repository.resetWalletBalanceAndClearTransactions(uid)
-                }
-            }
-        }
-    }
+    private val _isLoadingBanks = MutableStateFlow(false)
+    val isLoadingBanks: StateFlow<Boolean> = _isLoadingBanks.asStateFlow()
 
-    fun resetWalletBalance() {
-        viewModelScope.launch {
-            val uid = repository.currentUserId
-            if (uid != null) {
-                repository.resetWalletBalanceAndClearTransactions(uid)
-            }
-        }
-    }
+    private val _bankNameResolutionState = MutableStateFlow<BankNameResolutionState>(BankNameResolutionState.Idle)
+    val bankNameResolutionState: StateFlow<BankNameResolutionState> = _bankNameResolutionState.asStateFlow()
 
-    fun checkExistingSession() {
-        _isSessionRestoring.value = true
-        viewModelScope.launch {
-            try {
-                restoreSupabaseSessionInternal()
-            } finally {
-                _isSessionRestoring.value = false
-            }
-        }
-    }
+    // Sprint 2: Server-backed 4-digit Transaction PIN & Biometric preferences (declared before init{})
+    private val _hasTransactionPin = MutableStateFlow<Boolean?>(null)
+    val hasTransactionPin: StateFlow<Boolean?> = _hasTransactionPin.asStateFlow()
 
-    /**
-     * Attempts to restore an authenticated Supabase session from hardware-backed encrypted storage.
-     * Supabase session state is the sole authority for account authentication.
-     * Legacy phone OTPs, locally signed JWTs, and Room onboarding flags are strictly rejected.
-     */
-    suspend fun restoreSupabaseSession(): Boolean {
-        return restoreSupabaseSessionInternal()
-    }
+    private val _hasCheckedCloudPinStatus = MutableStateFlow(false)
+    val hasCheckedCloudPinStatus: StateFlow<Boolean> = _hasCheckedCloudPinStatus.asStateFlow()
 
-    private suspend fun restoreSupabaseSessionInternal(): Boolean {
-        val currentSession = supabaseAuthRepository.getCurrentSession()
-        if (currentSession != null) {
-            _authState.value = AuthState.Authenticated(supabaseSession = currentSession)
-            return true
-        }
+    private val _onboardingPinSetupDismissed = MutableStateFlow(false)
+    val onboardingPinSetupDismissed: StateFlow<Boolean> = _onboardingPinSetupDismissed.asStateFlow()
 
-        return when (val refreshResult = supabaseAuthRepository.refreshSession()) {
-            is SupabaseAuthResult.Authenticated -> {
-                _authState.value = AuthState.Authenticated(supabaseSession = refreshResult.session)
-                true
-            }
-            else -> {
-                _authState.value = AuthState.Unauthenticated
-                false
-            }
-        }
-    }
+    private val _fingerprintLoginEnabled = MutableStateFlow(false)
+    val fingerprintLoginEnabled: StateFlow<Boolean> = _fingerprintLoginEnabled.asStateFlow()
+
+    private val _fingerprintTransferEnabled = MutableStateFlow(false)
+    val fingerprintTransferEnabled: StateFlow<Boolean> = _fingerprintTransferEnabled.asStateFlow()
+
+    private val _pinOperationState = MutableStateFlow<PinOperationState>(PinOperationState.Idle)
+    val pinOperationState: StateFlow<PinOperationState> = _pinOperationState.asStateFlow()
+
+    // Sprint 3: RimontPay 10-digit Account Number, optional @username tag, P2P lookup & recent recipients
+    private val _rimontAccountNumber = MutableStateFlow("")
+    val rimontAccountNumber: StateFlow<String> = _rimontAccountNumber.asStateFlow()
+
+    private val _usernameTag = MutableStateFlow<String?>(null)
+    val usernameTag: StateFlow<String?> = _usernameTag.asStateFlow()
+
+    private val _p2pLookupState = MutableStateFlow<P2pLookupState>(P2pLookupState.Idle)
+    val p2pLookupState: StateFlow<P2pLookupState> = _p2pLookupState.asStateFlow()
+
+    private val _recentP2pRecipients = MutableStateFlow<List<RecentP2pRecipient>>(emptyList())
+    val recentP2pRecipients: StateFlow<List<RecentP2pRecipient>> = _recentP2pRecipients.asStateFlow()
 
     // Flow bindings from database bound strictly to authenticated user session
+    // Declared BEFORE init {} so collectors launched inside init never observe an uninitialized null StateFlow.
     val userProfile: StateFlow<UserProfile?> = authState
         .map { state -> (state as? AuthState.Authenticated)?.supabaseSession?.userId }
         .flatMapLatest { userId ->
@@ -275,6 +253,381 @@ class RimontViewModel @JvmOverloads constructor(
             if (userId != null) repository.notificationPreferencesFlow(userId) else flowOf(null)
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+
+    init {
+        checkExistingSession()
+        purgeFakeInitialBalance()
+        viewModelScope.launch {
+            repository.ensureBillerPlansSeeded()
+        }
+        viewModelScope.launch {
+            var lastSyncedUserId: String? = null
+            var syncJob: kotlinx.coroutines.Job? = null
+            authState.collect { state ->
+                val session = (state as? AuthState.Authenticated)?.supabaseSession
+                repository.currentUserId = session?.userId
+                if (session != null && session.userId.isNotBlank()) {
+                    val savedPrefs = securityPreferencesStore.getPreferences(session.userId)
+                    _fingerprintLoginEnabled.value = savedPrefs.fingerprintLoginEnabled
+                    _fingerprintTransferEnabled.value = savedPrefs.fingerprintTransferEnabled
+                    _recentP2pRecipients.value = recentRecipientsStore.getRecentRecipients(session.userId)
+                    if (_hasTransactionPin.value == null && savedPrefs.hasTransactionPin) {
+                        _hasTransactionPin.value = true
+                    }
+                    if (_rimontAccountNumber.value.isBlank()) {
+                        _rimontAccountNumber.value = savedPrefs.rimontAccountNumber.takeIf { it.length == 10 }
+                            ?: P2pIdentifierUtils.deriveFallbackRimontAccountNumber(session.phone, session.userId)
+                    }
+                    if (_usernameTag.value == null && !savedPrefs.usernameTag.isNullOrBlank()) {
+                        _usernameTag.value = savedPrefs.usernameTag
+                    }
+
+                    persistSavedAccountSnapshot(session, userProfile.value)
+                    if (session.userId != lastSyncedUserId) {
+                        lastSyncedUserId = session.userId
+                        _onboardingPinSetupDismissed.value = false
+                        _hasCheckedCloudPinStatus.value = false
+                        syncJob?.cancel()
+                        syncJob = launch {
+                            val syncResult = supabaseLedgerRepository.syncAccountFromCloud(session)
+                            syncResult.onSuccess { summary ->
+                                _hasTransactionPin.value = summary.hasTransactionPin
+                                _hasCheckedCloudPinStatus.value = true
+                                if (summary.rimontAccountNumber.length == 10) {
+                                    _rimontAccountNumber.value = summary.rimontAccountNumber
+                                }
+                                _usernameTag.value = summary.usernameTag
+                                val currentPrefs = securityPreferencesStore.getPreferences(session.userId)
+                                securityPreferencesStore.savePreferences(
+                                    currentPrefs.copy(
+                                        hasTransactionPin = summary.hasTransactionPin,
+                                        rimontAccountNumber = summary.rimontAccountNumber.ifBlank { currentPrefs.rimontAccountNumber },
+                                        usernameTag = summary.usernameTag ?: currentPrefs.usernameTag
+                                    )
+                                )
+                            }.onFailure {
+                                val pinCheck = supabaseLedgerRepository.fetchHasTransactionPin(session.userId)
+                                pinCheck.onSuccess { hasPin ->
+                                    _hasTransactionPin.value = hasPin
+                                    _hasCheckedCloudPinStatus.value = true
+                                    val currentPrefs = securityPreferencesStore.getPreferences(session.userId)
+                                    if (currentPrefs.hasTransactionPin != hasPin) {
+                                        securityPreferencesStore.savePreferences(
+                                            currentPrefs.copy(hasTransactionPin = hasPin)
+                                        )
+                                    }
+                                }
+                            }
+                            val updatedProfile = repository.getUserProfileSnapshot(session.userId)
+                            persistSavedAccountSnapshot(session, updatedProfile)
+                            loadVtuOrders()
+                            loadNigerianBanks()
+                        }
+                    }
+                } else {
+                    lastSyncedUserId = null
+                    syncJob?.cancel()
+                    syncJob = null
+                    vtuPollingJob?.cancel()
+                    vtuPollingJob = null
+                    p2pResolveJob?.cancel()
+                    p2pResolveJob = null
+                    _vtuOrders.value = emptyList()
+                    _vtuCheckoutState.value = VtuCheckoutState.Idle
+                    _dataPlans.value = emptyList()
+                    _virtualAccountState.value = VirtualAccountState.Idle
+                    _p2pLookupState.value = P2pLookupState.Idle
+                    if (!_isSessionLocked.value) {
+                        _hasTransactionPin.value = null
+                        _hasCheckedCloudPinStatus.value = false
+                        _onboardingPinSetupDismissed.value = false
+                        _fingerprintLoginEnabled.value = false
+                        _fingerprintTransferEnabled.value = false
+                        _rimontAccountNumber.value = ""
+                        _usernameTag.value = null
+                        _recentP2pRecipients.value = emptyList()
+                    }
+                }
+            }
+        }
+        viewModelScope.launch {
+            userProfile.collect { profile ->
+                val session = currentSupabaseSession
+                if (session != null && profile != null && profile.userId == session.userId) {
+                    persistSavedAccountSnapshot(session, profile)
+                }
+            }
+        }
+    }
+
+    private fun persistSavedAccountSnapshot(session: SupabaseUserSession, profile: UserProfile?) {
+        if (session.userId.isBlank() || session.userId == com.example.data.LEGACY_USER_ID) return
+        val existing = _savedAccount.value?.takeIf { it.userId == session.userId }
+        val resolvedName = profile?.fullName?.takeIf { it.isNotBlank() }
+            ?: session.fullName?.takeIf { it.isNotBlank() }
+            ?: existing?.fullName?.takeIf { it.isNotBlank() }
+            ?: session.email?.substringBefore("@")?.takeIf { it.isNotBlank() }
+            ?: session.phone?.takeIf { it.isNotBlank() }
+            ?: "RimontPay User"
+        val resolvedEmail = session.email?.takeIf { it.isNotBlank() }
+            ?: profile?.email?.takeIf { it.isNotBlank() }
+            ?: existing?.email.orEmpty()
+        val resolvedPhone = session.phone?.takeIf { it.isNotBlank() }
+            ?: profile?.phoneNumber?.takeIf { it.isNotBlank() }
+            ?: existing?.phoneNumber.orEmpty()
+
+        val updated = SavedAccountProfile(
+            userId = session.userId,
+            fullName = resolvedName,
+            email = resolvedEmail,
+            phoneNumber = resolvedPhone,
+            avatarInitials = SavedAccountProfile.computeInitials(resolvedName),
+            avatarUrl = existing?.avatarUrl,
+            lastSignedInEpochMs = System.currentTimeMillis()
+        )
+        savedAccountStore.saveAccount(updated)
+        _savedAccount.value = updated
+    }
+
+    fun refreshAuthoritativeWallet() {
+        val session = currentSupabaseSession ?: return
+        viewModelScope.launch {
+            supabaseLedgerRepository.syncAccountFromCloud(session).onSuccess { summary ->
+                if (summary.rimontAccountNumber.length == 10) {
+                    _rimontAccountNumber.value = summary.rimontAccountNumber
+                }
+                if (!summary.usernameTag.isNullOrBlank()) {
+                    _usernameTag.value = summary.usernameTag
+                }
+            }
+            loadVtuOrders()
+        }
+    }
+
+    // Ensures any legacy pre-populated fake balance and transactions are cleared to 0.0 NGN
+    private fun purgeFakeInitialBalance() {
+        viewModelScope.launch {
+            val uid = repository.currentUserId
+            if (uid != null && uid != com.example.data.LEGACY_USER_ID) {
+                val w = repository.getWalletSnapshot(uid)
+                if (w != null && w.balance == 25000.0) {
+                    repository.resetWalletBalanceAndClearTransactions(uid)
+                }
+            }
+        }
+    }
+
+    fun resetWalletBalance() {
+        viewModelScope.launch {
+            val uid = repository.currentUserId
+            if (uid != null) {
+                repository.resetWalletBalanceAndClearTransactions(uid)
+            }
+        }
+    }
+
+    fun checkExistingSession() {
+        _isSessionRestoring.value = true
+        viewModelScope.launch {
+            try {
+                val existingSaved = savedAccountStore.getSavedAccount()
+                _savedAccount.value = existingSaved
+                if (existingSaved != null && existingSaved.userId.isNotBlank()) {
+                    val savedPrefs = securityPreferencesStore.getPreferences(existingSaved.userId)
+                    _fingerprintLoginEnabled.value = savedPrefs.fingerprintLoginEnabled
+                    _fingerprintTransferEnabled.value = savedPrefs.fingerprintTransferEnabled
+                }
+                val restored = restoreSupabaseSessionInternal()
+                if (restored || existingSaved != null) {
+                    val activeSession = currentSupabaseSession
+                    if (activeSession != null && existingSaved == null) {
+                        val localProfile = repository.getUserProfileSnapshot(activeSession.userId)
+                        persistSavedAccountSnapshot(activeSession, localProfile)
+                    }
+                    _isSessionLocked.value = true
+                } else {
+                    _isSessionLocked.value = false
+                }
+            } finally {
+                _isSessionRestoring.value = false
+            }
+        }
+    }
+
+    /**
+     * Locks the active or saved session when the app is minimized/backgrounded (ON_STOP)
+     * so returning to the app shows the OPay-style Quick Re-Login screen instead of exposing
+     * account balances or resetting to the full login flow.
+     */
+    fun onAppBackgrounded() {
+        if (isSupabaseAuthenticated || _savedAccount.value != null) {
+            _lockScreenError.value = null
+            _isSessionLocked.value = true
+        }
+    }
+
+    fun clearLockScreenError() {
+        _lockScreenError.value = null
+    }
+
+    /**
+     * Unlocks the Quick Re-Login screen after a verified Android BiometricPrompt check,
+     * requiring a valid active or refreshable Supabase session.
+     */
+    fun unlockWithBiometricSuccess() {
+        if (_isUnlocking.value) return
+        viewModelScope.launch {
+            _isUnlocking.value = true
+            _lockScreenError.value = null
+            try {
+                val current = supabaseAuthRepository.getCurrentSession()
+                if (current != null) {
+                    _authState.value = AuthState.Authenticated(supabaseSession = current)
+                    _isSessionLocked.value = false
+                    refreshAuthoritativeWallet()
+                } else if (restoreSupabaseSessionInternal()) {
+                    _isSessionLocked.value = false
+                    refreshAuthoritativeWallet()
+                } else {
+                    _lockScreenError.value = "Your session expired. Please unlock using your Password or Passkey."
+                }
+            } catch (e: Exception) {
+                Log.w("RimontViewModel", "Biometric unlock check failed: ${e.message}")
+                _lockScreenError.value = "Unable to restore session. Please enter your Password or use Passkey."
+            } finally {
+                _isUnlocking.value = false
+            }
+        }
+    }
+
+    /**
+     * Unlocks the Quick Re-Login screen by verifying only the user's password against
+     * Supabase Auth using the persisted saved account email.
+     */
+    fun unlockWithPassword(password: String) {
+        val email = _savedAccount.value?.email?.trim().orEmpty()
+        if (email.isBlank() || !email.contains("@")) {
+            _lockScreenError.value = "No email address is linked to this saved profile. Please use Passkey or Switch Account."
+            return
+        }
+        if (password.isBlank()) {
+            _lockScreenError.value = "Please enter your password to unlock."
+            return
+        }
+        if (!authMutex.tryLock()) {
+            return
+        }
+        viewModelScope.launch {
+            _isUnlocking.value = true
+            _lockScreenError.value = null
+            try {
+                when (val result = supabaseAuthRepository.signInWithEmail(email, password)) {
+                    is SupabaseAuthResult.Authenticated -> {
+                        _authState.value = AuthState.Authenticated(supabaseSession = result.session)
+                        _isSessionLocked.value = false
+                        _lockScreenError.value = null
+                    }
+                    is SupabaseAuthResult.Error -> {
+                        _lockScreenError.value = result.message
+                    }
+                    else -> {
+                        _lockScreenError.value = "Unable to verify password. Please try again."
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("RimontViewModel", "Unexpected error unlocking with password", e)
+                _lockScreenError.value = e.localizedMessage ?: "Password verification failed."
+            } finally {
+                _isUnlocking.value = false
+                authMutex.unlock()
+            }
+        }
+    }
+
+    /**
+     * Unlocks the Quick Re-Login screen using a WebAuthn Passkey via Credential Manager.
+     */
+    fun unlockWithPasskey(
+        onCredentialPrompt: suspend (optionsJson: String) -> PasskeyPromptResult
+    ) {
+        if (!authMutex.tryLock()) {
+            return
+        }
+        viewModelScope.launch {
+            _isUnlocking.value = true
+            _lockScreenError.value = null
+            try {
+                when (val optionsResult = supabaseAuthRepository.getPasskeyAuthenticationOptions()) {
+                    is PasskeyOptionsResult.Error -> {
+                        _lockScreenError.value = optionsResult.message
+                    }
+                    is PasskeyOptionsResult.Ready -> {
+                        when (val promptOutcome = onCredentialPrompt(optionsResult.optionsJson)) {
+                            is PasskeyPromptResult.Cancelled -> {
+                                _lockScreenError.value = null
+                            }
+                            is PasskeyPromptResult.Failure -> {
+                                _lockScreenError.value = promptOutcome.message
+                            }
+                            is PasskeyPromptResult.Success -> {
+                                when (val verifyResult = supabaseAuthRepository.verifyPasskeyAuthentication(
+                                    challengeId = optionsResult.challengeId,
+                                    credentialJson = promptOutcome.credentialJson
+                                )) {
+                                    is SupabaseAuthResult.Authenticated -> {
+                                        _authState.value = AuthState.Authenticated(supabaseSession = verifyResult.session)
+                                        _isSessionLocked.value = false
+                                        _lockScreenError.value = null
+                                    }
+                                    is SupabaseAuthResult.Error -> {
+                                        _lockScreenError.value = verifyResult.message
+                                    }
+                                    else -> {
+                                        _lockScreenError.value = "Passkey verification failed."
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("RimontViewModel", "Unexpected error unlocking with Passkey", e)
+                _lockScreenError.value = e.localizedMessage ?: "Passkey unlock failed."
+            } finally {
+                _isUnlocking.value = false
+                authMutex.unlock()
+            }
+        }
+    }
+
+    /**
+     * Attempts to restore an authenticated Supabase session from hardware-backed encrypted storage.
+     * Supabase session state is the sole authority for account authentication.
+     * Legacy phone OTPs, locally signed JWTs, and Room onboarding flags are strictly rejected.
+     */
+    suspend fun restoreSupabaseSession(): Boolean {
+        return restoreSupabaseSessionInternal()
+    }
+
+    private suspend fun restoreSupabaseSessionInternal(): Boolean {
+        val currentSession = supabaseAuthRepository.getCurrentSession()
+        if (currentSession != null) {
+            _authState.value = AuthState.Authenticated(supabaseSession = currentSession)
+            return true
+        }
+
+        return when (val refreshResult = supabaseAuthRepository.refreshSession()) {
+            is SupabaseAuthResult.Authenticated -> {
+                _authState.value = AuthState.Authenticated(supabaseSession = refreshResult.session)
+                true
+            }
+            else -> {
+                _authState.value = AuthState.Unauthenticated
+                false
+            }
+        }
+    }
+
 
     fun markNotificationRead(id: String) {
         viewModelScope.launch {
@@ -383,6 +736,8 @@ class RimontViewModel @JvmOverloads constructor(
                 _authState.value = AuthState.Authenticating
                 when (val result = supabaseAuthRepository.signUpWithEmail(sanitizedEmail, password)) {
                     is SupabaseAuthResult.Authenticated -> {
+                        _isSessionLocked.value = false
+                        _lockScreenError.value = null
                         _authState.value = AuthState.Authenticated(supabaseSession = result.session)
                     }
                     is SupabaseAuthResult.EmailConfirmationRequired -> {
@@ -446,6 +801,8 @@ class RimontViewModel @JvmOverloads constructor(
                 _authState.value = AuthState.Authenticating
                 when (val result = supabaseAuthRepository.signInWithEmail(sanitizedEmail, password)) {
                     is SupabaseAuthResult.Authenticated -> {
+                        _isSessionLocked.value = false
+                        _lockScreenError.value = null
                         _authState.value = AuthState.Authenticated(supabaseSession = result.session)
                     }
                     is SupabaseAuthResult.Error -> {
@@ -466,6 +823,302 @@ class RimontViewModel @JvmOverloads constructor(
                 _authState.value = AuthState.Error(
                     message = e.message ?: "Sign in failed unexpectedly.",
                     code = SupabaseAuthErrorCode.UNKNOWN
+                )
+            } finally {
+                authMutex.unlock()
+            }
+        }
+    }
+
+    /**
+     * Unified Sign-Up collecting Full Name, Nigerian Phone Number (auto-converted into 10-digit
+     * `rimont_account_number`), Email Address, and Password via standard Supabase Email + Password auth,
+     * never invoking SMS OTP.
+     */
+    fun signUpUnified(fullName: String, phone: String, email: String, password: String) {
+        if (!authMutex.tryLock()) {
+            Log.w("RimontViewModel", "Authentication operation in progress; duplicate unified sign up rejected.")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val sanitizedName = fullName.trim().replace(Regex("\\s+"), " ")
+                if (sanitizedName.length < 2) {
+                    _authState.value = AuthState.Error(
+                        message = "Please enter your full name.",
+                        code = SupabaseAuthErrorCode.INVALID_CREDENTIALS
+                    )
+                    return@launch
+                }
+                val normalizedPhone = SupabaseAuthRepository.normalizePhoneE164(phone)
+                val rimontAcc = normalizedPhone?.let { SupabaseAuthRepository.deriveRimontAccountNumberFromPhone(it) }
+                if (normalizedPhone == null || rimontAcc == null) {
+                    _authState.value = AuthState.Error(
+                        message = "Please enter a valid Nigerian phone number (e.g. 08031234567).",
+                        code = SupabaseAuthErrorCode.INVALID_CREDENTIALS
+                    )
+                    return@launch
+                }
+                val sanitizedEmail = email.trim().lowercase()
+                if (!SupabaseAuthRepository.isValidEmailFormat(sanitizedEmail)) {
+                    _authState.value = AuthState.Error(
+                        message = "Please enter a valid email address.",
+                        code = SupabaseAuthErrorCode.INVALID_CREDENTIALS
+                    )
+                    return@launch
+                }
+                if (password.length < SupabaseAuthRepository.MIN_PASSWORD_LENGTH) {
+                    _authState.value = AuthState.Error(
+                        message = "Password must be at least ${SupabaseAuthRepository.MIN_PASSWORD_LENGTH} characters long.",
+                        code = SupabaseAuthErrorCode.WEAK_PASSWORD
+                    )
+                    return@launch
+                }
+
+                _authState.value = AuthState.Authenticating
+                when (val result = supabaseAuthRepository.signUpWithDetails(
+                    fullName = sanitizedName,
+                    phone = normalizedPhone,
+                    email = sanitizedEmail,
+                    password = password
+                )) {
+                    is SupabaseAuthResult.Authenticated -> {
+                        _rimontAccountNumber.value = rimontAcc
+                        _isSessionLocked.value = false
+                        _lockScreenError.value = null
+                        _authState.value = AuthState.Authenticated(supabaseSession = result.session)
+                    }
+                    is SupabaseAuthResult.EmailConfirmationRequired -> {
+                        _authState.value = AuthState.EmailConfirmationRequired(
+                            email = result.email,
+                            message = "Account created! Please check your email (${result.email}) to confirm your account before signing in."
+                        )
+                    }
+                    is SupabaseAuthResult.OtpSent -> {
+                        _authState.value = AuthState.OtpSent(
+                            message = result.message,
+                            email = result.email
+                        )
+                    }
+                    is SupabaseAuthResult.Error -> {
+                        _authState.value = AuthState.Error(
+                            message = result.message,
+                            code = result.code
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("RimontViewModel", "Unexpected exception during signUpUnified", e)
+                _authState.value = AuthState.Error(
+                    message = e.message ?: "Sign up failed unexpectedly.",
+                    code = SupabaseAuthErrorCode.UNKNOWN
+                )
+            } finally {
+                authMutex.unlock()
+            }
+        }
+    }
+
+    /**
+     * Unified Sign-In accepting either an Email Address or Nigerian Phone Number alongside Password.
+     * If a phone number is entered, resolves the linked email via `get_email_by_phone` RPC and signs in
+     * via Email + Password without ever triggering SMS OTP.
+     */
+    fun signInUnified(identifier: String, password: String) {
+        if (!authMutex.tryLock()) {
+            Log.w("RimontViewModel", "Authentication operation in progress; duplicate unified sign in rejected.")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val trimmed = identifier.trim()
+                if (trimmed.isBlank()) {
+                    _authState.value = AuthState.Error(
+                        message = "Please enter your email address or phone number.",
+                        code = SupabaseAuthErrorCode.INVALID_CREDENTIALS
+                    )
+                    return@launch
+                }
+                val isEmail = trimmed.contains("@")
+                if (isEmail && !SupabaseAuthRepository.isValidEmailFormat(trimmed)) {
+                    _authState.value = AuthState.Error(
+                        message = "Please enter a valid email address.",
+                        code = SupabaseAuthErrorCode.INVALID_CREDENTIALS
+                    )
+                    return@launch
+                }
+                if (!isEmail && SupabaseAuthRepository.normalizePhoneE164(trimmed) == null) {
+                    _authState.value = AuthState.Error(
+                        message = "Please enter a valid email address or Nigerian phone number (e.g. 08031234567).",
+                        code = SupabaseAuthErrorCode.INVALID_CREDENTIALS
+                    )
+                    return@launch
+                }
+                if (password.isBlank()) {
+                    _authState.value = AuthState.Error(
+                        message = "Password cannot be blank.",
+                        code = SupabaseAuthErrorCode.INVALID_CREDENTIALS
+                    )
+                    return@launch
+                }
+
+                _authState.value = AuthState.Authenticating
+                when (val result = supabaseAuthRepository.signInWithIdentifier(trimmed, password)) {
+                    is SupabaseAuthResult.Authenticated -> {
+                        _isSessionLocked.value = false
+                        _lockScreenError.value = null
+                        _authState.value = AuthState.Authenticated(supabaseSession = result.session)
+                    }
+                    is SupabaseAuthResult.Error -> {
+                        _authState.value = AuthState.Error(
+                            message = result.message,
+                            code = result.code
+                        )
+                    }
+                    else -> {
+                        _authState.value = AuthState.Error(
+                            message = "Unexpected authentication result.",
+                            code = SupabaseAuthErrorCode.UNKNOWN
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("RimontViewModel", "Unexpected exception during signInUnified", e)
+                _authState.value = AuthState.Error(
+                    message = e.message ?: "Sign in failed unexpectedly.",
+                    code = SupabaseAuthErrorCode.UNKNOWN
+                )
+            } finally {
+                authMutex.unlock()
+            }
+        }
+    }
+
+    /**
+     * Authenticates a user using a WebAuthn Passkey via Jetpack Credential Manager
+     * and Supabase Auth Passkeys (`/auth/v1/passkeys/authentication/...`).
+     */
+    fun signInWithPasskey(
+        onCredentialPrompt: suspend (optionsJson: String) -> PasskeyPromptResult
+    ) {
+        if (!authMutex.tryLock()) {
+            Log.w("RimontViewModel", "Authentication operation in progress; duplicate passkey sign-in rejected.")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                _authState.value = AuthState.Authenticating
+                when (val optionsResult = supabaseAuthRepository.getPasskeyAuthenticationOptions()) {
+                    is PasskeyOptionsResult.Error -> {
+                        _authState.value = AuthState.Error(
+                            message = optionsResult.message,
+                            code = optionsResult.code
+                        )
+                    }
+                    is PasskeyOptionsResult.Ready -> {
+                        when (val promptOutcome = onCredentialPrompt(optionsResult.optionsJson)) {
+                            is PasskeyPromptResult.Cancelled -> {
+                                _authState.value = AuthState.Unauthenticated
+                            }
+                            is PasskeyPromptResult.Failure -> {
+                                _authState.value = AuthState.Error(
+                                    message = promptOutcome.message,
+                                    code = promptOutcome.code
+                                )
+                            }
+                            is PasskeyPromptResult.Success -> {
+                                _authState.value = AuthState.Verifying
+                                when (val verifyResult = supabaseAuthRepository.verifyPasskeyAuthentication(
+                                    challengeId = optionsResult.challengeId,
+                                    credentialJson = promptOutcome.credentialJson
+                                )) {
+                                    is SupabaseAuthResult.Authenticated -> {
+                                        _isSessionLocked.value = false
+                                        _lockScreenError.value = null
+                                        _authState.value = AuthState.Authenticated(supabaseSession = verifyResult.session)
+                                    }
+                                    is SupabaseAuthResult.Error -> {
+                                        _authState.value = AuthState.Error(
+                                            message = verifyResult.message,
+                                            code = verifyResult.code
+                                        )
+                                    }
+                                    else -> {
+                                        _authState.value = AuthState.Error(
+                                            message = "Unexpected passkey verification result.",
+                                            code = SupabaseAuthErrorCode.UNKNOWN
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("RimontViewModel", "Unexpected exception during signInWithPasskey", e)
+                _authState.value = AuthState.Error(
+                    message = e.message ?: "Passkey sign-in failed unexpectedly.",
+                    code = SupabaseAuthErrorCode.UNKNOWN
+                )
+            } finally {
+                authMutex.unlock()
+            }
+        }
+    }
+
+    fun resetPasskeyRegistrationState() {
+        _passkeyRegistrationState.value = PasskeyRegistrationState.Idle
+    }
+
+    /**
+     * Registers a new biometric Passkey for the currently authenticated user account.
+     */
+    fun registerPasskey(
+        friendlyName: String? = null,
+        onCredentialPrompt: suspend (optionsJson: String) -> PasskeyPromptResult
+    ) {
+        if (!authMutex.tryLock()) {
+            return
+        }
+        viewModelScope.launch {
+            try {
+                _passkeyRegistrationState.value = PasskeyRegistrationState.Processing
+                when (val optionsResult = supabaseAuthRepository.getPasskeyRegistrationOptions()) {
+                    is PasskeyOptionsResult.Error -> {
+                        _passkeyRegistrationState.value = PasskeyRegistrationState.Error(optionsResult.message)
+                    }
+                    is PasskeyOptionsResult.Ready -> {
+                        when (val promptOutcome = onCredentialPrompt(optionsResult.optionsJson)) {
+                            is PasskeyPromptResult.Cancelled -> {
+                                _passkeyRegistrationState.value = PasskeyRegistrationState.Idle
+                            }
+                            is PasskeyPromptResult.Failure -> {
+                                _passkeyRegistrationState.value = PasskeyRegistrationState.Error(promptOutcome.message)
+                            }
+                            is PasskeyPromptResult.Success -> {
+                                when (val verifyResult = supabaseAuthRepository.verifyPasskeyRegistration(
+                                    challengeId = optionsResult.challengeId,
+                                    credentialJson = promptOutcome.credentialJson,
+                                    friendlyName = friendlyName
+                                )) {
+                                    is SupabaseAuthResult.OtpSent -> {
+                                        _passkeyRegistrationState.value = PasskeyRegistrationState.Success(verifyResult.message)
+                                    }
+                                    is SupabaseAuthResult.Error -> {
+                                        _passkeyRegistrationState.value = PasskeyRegistrationState.Error(verifyResult.message)
+                                    }
+                                    else -> {
+                                        _passkeyRegistrationState.value = PasskeyRegistrationState.Success("Passkey registered successfully.")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("RimontViewModel", "Unexpected exception during registerPasskey", e)
+                _passkeyRegistrationState.value = PasskeyRegistrationState.Error(
+                    e.localizedMessage ?: "Failed to register passkey."
                 )
             } finally {
                 authMutex.unlock()
@@ -556,6 +1209,8 @@ class RimontViewModel @JvmOverloads constructor(
                 _authState.value = AuthState.Verifying
                 when (val result = supabaseAuthRepository.verifyEmailOtp(sanitizedEmail, sanitizedToken)) {
                     is SupabaseAuthResult.Authenticated -> {
+                        _isSessionLocked.value = false
+                        _lockScreenError.value = null
                         _authState.value = AuthState.Authenticated(supabaseSession = result.session)
                     }
                     is SupabaseAuthResult.Error -> {
@@ -667,6 +1322,8 @@ class RimontViewModel @JvmOverloads constructor(
                 _authState.value = AuthState.Verifying
                 when (val result = supabaseAuthRepository.verifyPhoneOtp(normalizedPhone, sanitizedCode)) {
                     is SupabaseAuthResult.Authenticated -> {
+                        _isSessionLocked.value = false
+                        _lockScreenError.value = null
                         _authState.value = AuthState.Authenticated(supabaseSession = result.session)
                     }
                     is SupabaseAuthResult.Error -> {
@@ -722,6 +1379,8 @@ class RimontViewModel @JvmOverloads constructor(
 
     fun completeBiometricSetup(enabled: Boolean) {
         val activeSession = supabaseAuthRepository.getCurrentSession()
+        _isSessionLocked.value = false
+        _lockScreenError.value = null
         _authState.value = if (activeSession != null) {
             AuthState.Authenticated(supabaseSession = activeSession)
         } else {
@@ -741,13 +1400,55 @@ class RimontViewModel @JvmOverloads constructor(
     }
 
     fun setBiometricsEnabled(enabled: Boolean) {
+        setFingerprintLoginEnabled(enabled)
+    }
+
+    fun setFingerprintLoginEnabled(enabled: Boolean) {
+        _fingerprintLoginEnabled.value = enabled
+        val userId = currentSupabaseSession?.userId ?: _savedAccount.value?.userId
+        if (!userId.isNullOrBlank()) {
+            val current = securityPreferencesStore.getPreferences(userId)
+            securityPreferencesStore.savePreferences(
+                current.copy(fingerprintLoginEnabled = enabled)
+            )
+        }
         viewModelScope.launch {
-            val profile = repository.getUserProfileSnapshot() ?: return@launch
-            repository.updateBiometrics(enabled, profile)
+            try {
+                val profile = repository.getUserProfileSnapshot() ?: return@launch
+                repository.updateBiometrics(enabled, profile)
+            } catch (e: Exception) {
+                Log.w("RimontViewModel", "Failed updating biometric login pref: ${e.message}")
+            }
+        }
+    }
+
+    fun setFingerprintTransferEnabled(enabled: Boolean) {
+        _fingerprintTransferEnabled.value = enabled
+        val userId = currentSupabaseSession?.userId ?: _savedAccount.value?.userId
+        if (!userId.isNullOrBlank()) {
+            val current = securityPreferencesStore.getPreferences(userId)
+            securityPreferencesStore.savePreferences(
+                current.copy(fingerprintTransferEnabled = enabled)
+            )
         }
     }
 
     fun logout() {
+        _isSessionLocked.value = false
+        _lockScreenError.value = null
+        _isUnlocking.value = false
+        _savedAccount.value = null
+        savedAccountStore.clear()
+        _hasTransactionPin.value = null
+        _hasCheckedCloudPinStatus.value = false
+        _onboardingPinSetupDismissed.value = false
+        _fingerprintLoginEnabled.value = false
+        _fingerprintTransferEnabled.value = false
+        _pinOperationState.value = PinOperationState.Idle
+        _rimontAccountNumber.value = ""
+        _usernameTag.value = null
+        _p2pLookupState.value = P2pLookupState.Idle
+        _recentP2pRecipients.value = emptyList()
         _authState.value = AuthState.Unauthenticated
         viewModelScope.launch {
             try {
@@ -1277,6 +1978,237 @@ class RimontViewModel @JvmOverloads constructor(
         }
     }
 
+    fun resetP2pLookupState() {
+        p2pResolveJob?.cancel()
+        p2pResolveJob = null
+        _p2pLookupState.value = P2pLookupState.Idle
+    }
+
+    fun resolveP2pRecipient(rawIdentifier: String) {
+        val trimmed = rawIdentifier.trim()
+        if (trimmed.isBlank()) {
+            resetP2pLookupState()
+            return
+        }
+        val session = currentSupabaseSession
+        if (session == null) {
+            _p2pLookupState.value = P2pLookupState.Error("Your session has expired. Please sign in again.")
+            return
+        }
+        val profile = userProfile.value
+        if (P2pIdentifierUtils.isSelfIdentifier(
+                rawIdentifier = trimmed,
+                ownUserId = session.userId,
+                ownAccountNumber = _rimontAccountNumber.value,
+                ownUsernameTag = _usernameTag.value,
+                ownPhone = profile?.phoneNumber ?: session.phone,
+                ownEmail = profile?.email ?: session.email
+            )
+        ) {
+            p2pResolveJob?.cancel()
+            _p2pLookupState.value = P2pLookupState.Error(
+                "You cannot transfer money to your own RimontPay wallet."
+            )
+            return
+        }
+
+        p2pResolveJob?.cancel()
+        p2pResolveJob = viewModelScope.launch {
+            _p2pLookupState.value = P2pLookupState.Loading
+            val normalized = P2pIdentifierUtils.normalizeIdentifierForLookup(trimmed)
+            val result = supabaseLedgerRepository.lookupP2pRecipient(normalized)
+            result.fold(
+                onSuccess = { recipient ->
+                    if (recipient == null) {
+                        _p2pLookupState.value = P2pLookupState.Error(
+                            "No RimontPay account matched \"$trimmed\"."
+                        )
+                    } else if (recipient.recipientUserId == session.userId) {
+                        _p2pLookupState.value = P2pLookupState.Error(
+                            "You cannot transfer money to your own RimontPay wallet."
+                        )
+                    } else {
+                        _p2pLookupState.value = P2pLookupState.Verified(recipient)
+                    }
+                },
+                onFailure = { err ->
+                    _p2pLookupState.value = P2pLookupState.Error(
+                        err.message?.takeIf { it.isNotBlank() }
+                            ?: "Unable to verify recipient right now."
+                    )
+                }
+            )
+        }
+    }
+
+    fun sendP2pInstantTransfer(
+        recipient: P2pRecipientDto,
+        amount: Double,
+        narration: String? = null,
+        pinOrBiometricVerified: Boolean = true
+    ) {
+        if (!transferMutex.tryLock()) {
+            Log.w("RimontViewModel", "Instant P2P transfer in progress; duplicate submission rejected.")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val session = currentSupabaseSession
+                if (session == null) {
+                    _transactionStatus.value = TransactionStatus.Error(
+                        "Your session has expired. Please sign in again."
+                    )
+                    return@launch
+                }
+                if (recipient.recipientUserId == session.userId) {
+                    _transactionStatus.value = TransactionStatus.Error(
+                        "You cannot transfer money to your own RimontPay wallet."
+                    )
+                    return@launch
+                }
+                if (amount <= 0.0 || amount.isNaN() || amount.isInfinite()) {
+                    _transactionStatus.value = TransactionStatus.Error(
+                        "Please enter a valid transfer amount greater than ₦0.00."
+                    )
+                    return@launch
+                }
+                if (!pinOrBiometricVerified) {
+                    _transactionStatus.value = TransactionStatus.Error(
+                        "Transfer authorization via Fingerprint or 4-digit PIN is required."
+                    )
+                    return@launch
+                }
+
+                val targetIdentifier = recipient.rimontAccountNumber.takeIf { it.isNotBlank() }
+                    ?: recipient.usernameTag?.takeIf { it.isNotBlank() }?.let { "@${it.removePrefix("@")}" }
+                    ?: recipient.phoneE164.takeIf { it.isNotBlank() }
+                    ?: ""
+
+                if (targetIdentifier.isBlank()) {
+                    _transactionStatus.value = TransactionStatus.Error(
+                        "Missing verified RimontPay recipient identifier."
+                    )
+                    return@launch
+                }
+
+                val cleanNarration = narration?.trim()?.takeIf { it.isNotBlank() }
+                val signature = "${recipient.recipientUserId}|$targetIdentifier|$amount|${cleanNarration.orEmpty()}"
+                val idempotencyKey = if (pendingP2pTransferSignature == signature && pendingP2pIdempotencyKey != null) {
+                    pendingP2pIdempotencyKey!!
+                } else {
+                    "p2p-instant-${UUID.randomUUID()}".also { newKey ->
+                        pendingP2pTransferSignature = signature
+                        pendingP2pIdempotencyKey = newKey
+                    }
+                }
+
+                _transactionStatus.value = TransactionStatus.Loading
+                val result = supabaseLedgerRepository.transferP2pInstant(
+                    recipientIdentifier = targetIdentifier,
+                    amount = amount,
+                    narration = cleanNarration,
+                    idempotencyKey = idempotencyKey,
+                    pinOrBiometricVerified = true,
+                    fallbackRecipientPhone = recipient.phoneE164.takeIf { it.isNotBlank() }
+                )
+
+                result.fold(
+                    onSuccess = { transfer ->
+                        pendingP2pTransferSignature = null
+                        pendingP2pIdempotencyKey = null
+
+                        // Persist recipient to per-user encrypted recent recipients cache
+                        val updatedRecents = recentRecipientsStore.recordRecipient(
+                            ownerUserId = session.userId,
+                            recipient = RecentP2pRecipient(
+                                userId = recipient.recipientUserId,
+                                fullName = transfer.recipientName?.takeIf { it.isNotBlank() }
+                                    ?: recipient.fullName,
+                                rimontAccountNumber = transfer.recipientAccountNumber.ifBlank {
+                                    recipient.rimontAccountNumber
+                                },
+                                usernameTag = transfer.recipientUsernameTag ?: recipient.usernameTag,
+                                phoneNumber = transfer.recipientPhone.ifBlank { recipient.phoneE164 },
+                                emailMasked = recipient.emailMasked,
+                                avatarInitials = recipient.resolvedInitials
+                            )
+                        )
+                        _recentP2pRecipients.value = updatedRecents
+
+                        try {
+                            supabaseLedgerRepository.updateLocalWalletBalance(
+                                userId = session.userId,
+                                newBalance = transfer.newAvailableBalance
+                            )
+                        } catch (e: Exception) {
+                            Log.w("RimontViewModel", "Local balance update warning: ${e.message}")
+                        }
+
+                        supabaseLedgerRepository.syncAccountFromCloud(session)
+
+                        val recipientName = transfer.recipientName?.takeIf { it.isNotBlank() }
+                            ?: recipient.fullName.ifBlank { targetIdentifier }
+                        val acctDisplay = transfer.recipientAccountNumber.ifBlank {
+                            recipient.rimontAccountNumber
+                        }
+                        val tagDisplay = (transfer.recipientUsernameTag ?: recipient.usernameTag)
+                            ?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }?.let { " • @$it" }
+                            .orEmpty()
+                        val refDisplay = transfer.reference.ifBlank { transfer.journalId }
+
+                        _transactionStatus.value = TransactionStatus.Success(
+                            id = transfer.journalId,
+                            type = "P2P_TRANSFER",
+                            amount = transfer.amountTransferred,
+                            title = "RimontPay Transfer Successful",
+                            description = "₦${String.format(java.util.Locale.US, "%,.2f", transfer.amountTransferred)} sent instantly to $recipientName ($acctDisplay$tagDisplay)\nFee: ₦0.00 • Bal: ₦${String.format(java.util.Locale.US, "%,.2f", transfer.newAvailableBalance)}",
+                            reference = refDisplay
+                        )
+                    },
+                    onFailure = { error ->
+                        _transactionStatus.value = TransactionStatus.Error(
+                            error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName
+                        )
+                    }
+                )
+            } catch (e: Exception) {
+                Log.e("RimontViewModel", "Unexpected exception during sendP2pInstantTransfer", e)
+                _transactionStatus.value = TransactionStatus.Error(
+                    e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName
+                )
+            } finally {
+                transferMutex.unlock()
+            }
+        }
+    }
+
+    fun claimUsernameTag(rawTag: String, onComplete: (Boolean, String) -> Unit) {
+        val normalized = P2pIdentifierUtils.normalizeUsernameTag(rawTag)
+        if (normalized == null) {
+            onComplete(false, "Username must be 3–24 characters using letters, numbers, or underscores.")
+            return
+        }
+        val session = currentSupabaseSession
+        if (session == null) {
+            onComplete(false, "Your session has expired. Please sign in again.")
+            return
+        }
+        viewModelScope.launch {
+            val result = supabaseLedgerRepository.setUsernameTag(normalized)
+            result.fold(
+                onSuccess = { savedTag ->
+                    _usernameTag.value = savedTag
+                    val currentPrefs = securityPreferencesStore.getPreferences(session.userId)
+                    securityPreferencesStore.savePreferences(currentPrefs.copy(usernameTag = savedTag))
+                    onComplete(true, "@$savedTag saved to your RimontPay profile.")
+                },
+                onFailure = { err ->
+                    onComplete(false, err.message?.takeIf { it.isNotBlank() } ?: "Could not save @username.")
+                }
+            )
+        }
+    }
+
     // Outbound Nigerian Bank Withdrawal via Supabase Edge Function
     private val _bankWithdrawalState = MutableStateFlow<BankWithdrawalState>(BankWithdrawalState.Idle)
     val bankWithdrawalState: StateFlow<BankWithdrawalState> = _bankWithdrawalState.asStateFlow()
@@ -1285,14 +2217,219 @@ class RimontViewModel @JvmOverloads constructor(
         _bankWithdrawalState.value = BankWithdrawalState.Idle
     }
 
+    fun resetPinOperationState() {
+        _pinOperationState.value = PinOperationState.Idle
+    }
+
+    fun dismissOnboardingPinSetup() {
+        _onboardingPinSetupDismissed.value = true
+    }
+
+    fun createTransactionPin(
+        pin: String,
+        onSuccess: (() -> Unit)? = null
+    ) {
+        if (!pinMutationMutex.tryLock()) {
+            return
+        }
+        viewModelScope.launch {
+            try {
+                _pinOperationState.value = PinOperationState.Processing
+                val result = supabaseLedgerRepository.setTransactionPin(pin)
+                result.fold(
+                    onSuccess = {
+                        _hasTransactionPin.value = true
+                        _hasCheckedCloudPinStatus.value = true
+                        _onboardingPinSetupDismissed.value = true
+                        currentSupabaseSession?.userId?.takeIf { it.isNotBlank() }?.let { uid ->
+                            val prefs = securityPreferencesStore.getPreferences(uid)
+                            securityPreferencesStore.savePreferences(
+                                prefs.copy(hasTransactionPin = true)
+                            )
+                        }
+                        _pinOperationState.value = PinOperationState.Success("4-digit Transaction PIN created.")
+                        onSuccess?.invoke()
+                    },
+                    onFailure = { err ->
+                        _pinOperationState.value = PinOperationState.Error(
+                            err.message?.takeIf { it.isNotBlank() }
+                                ?: "Unable to create transaction PIN."
+                        )
+                    }
+                )
+            } finally {
+                pinMutationMutex.unlock()
+            }
+        }
+    }
+
+    fun changeTransactionPin(
+        currentPin: String,
+        newPin: String,
+        onSuccess: (() -> Unit)? = null
+    ) {
+        if (!pinMutationMutex.tryLock()) {
+            return
+        }
+        viewModelScope.launch {
+            try {
+                _pinOperationState.value = PinOperationState.Processing
+                val result = supabaseLedgerRepository.updateTransactionPin(currentPin, newPin)
+                result.fold(
+                    onSuccess = {
+                        _hasTransactionPin.value = true
+                        _hasCheckedCloudPinStatus.value = true
+                        currentSupabaseSession?.userId?.takeIf { it.isNotBlank() }?.let { uid ->
+                            val prefs = securityPreferencesStore.getPreferences(uid)
+                            securityPreferencesStore.savePreferences(
+                                prefs.copy(hasTransactionPin = true)
+                            )
+                        }
+                        _pinOperationState.value = PinOperationState.Success(
+                            "Transaction PIN updated successfully."
+                        )
+                        onSuccess?.invoke()
+                    },
+                    onFailure = { err ->
+                        _pinOperationState.value = PinOperationState.Error(
+                            err.message?.takeIf { it.isNotBlank() }
+                                ?: "Unable to update transaction PIN."
+                        )
+                    }
+                )
+            } finally {
+                pinMutationMutex.unlock()
+            }
+        }
+    }
+
+    suspend fun verifyTransactionPinWithResult(pin: String): Result<Boolean> {
+        val result = supabaseLedgerRepository.verifyTransactionPin(pin)
+        result.onFailure { err ->
+            val msg = err.message.orEmpty()
+            if (msg.contains("No transaction PIN is set", ignoreCase = true) ||
+                msg.contains("PIN_NOT_SET", ignoreCase = true)
+            ) {
+                _hasTransactionPin.value = false
+            }
+        }
+        return result
+    }
+
     suspend fun verifyTransactionPin(pin: String): Boolean {
-        val sanitized = pin.trim()
-        if (sanitized.length != 4 || !sanitized.all { it.isDigit() }) return false
-        val secureAuth = repository.getSecureAuthSnapshot()
-        val encrypted = secureAuth?.encryptedPin.orEmpty()
-        if (encrypted.isBlank()) return true
-        val decrypted = KeyStoreHelper.decrypt(encrypted)
-        return decrypted.isBlank() || sanitized == decrypted
+        return verifyTransactionPinWithResult(pin).getOrDefault(false)
+    }
+
+    private fun loadCachedBanksOrFallback(): List<NigerianBankOption> {
+        return try {
+            val raw = bankDirectoryPrefs.getString("cached_banks_json", null)
+            if (!raw.isNullOrBlank()) {
+                val decoded = kotlinx.serialization.json.Json {
+                    ignoreUnknownKeys = true
+                }.decodeFromString<List<NigerianBankOption>>(raw)
+                if (decoded.isNotEmpty()) return decoded
+            }
+            NIGERIAN_CBN_BANKS
+        } catch (_: Exception) {
+            NIGERIAN_CBN_BANKS
+        }
+    }
+
+    private fun cacheBanks(banks: List<NigerianBankOption>) {
+        if (banks.isEmpty()) return
+        try {
+            val encoded = kotlinx.serialization.json.Json {
+                encodeDefaults = true
+            }.encodeToString(
+                kotlinx.serialization.builtins.ListSerializer(NigerianBankOption.serializer()),
+                banks
+            )
+            bankDirectoryPrefs.edit()
+                .putString("cached_banks_json", encoded)
+                .putLong("cached_banks_ts", System.currentTimeMillis())
+                .apply()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun loadNigerianBanks(forceRefresh: Boolean = false) {
+        if (currentSupabaseSession == null) return
+        val lastFetch = try {
+            bankDirectoryPrefs.getLong("cached_banks_ts", 0L)
+        } catch (_: Exception) {
+            0L
+        }
+        val cacheFresh = (System.currentTimeMillis() - lastFetch) < 12 * 60 * 60 * 1000L
+        if (!forceRefresh && cacheFresh && _nigerianBanks.value.size > NIGERIAN_CBN_BANKS.size) {
+            return
+        }
+        if (fetchBanksJob?.isActive == true && !forceRefresh) return
+
+        fetchBanksJob?.cancel()
+        fetchBanksJob = viewModelScope.launch {
+            _isLoadingBanks.value = true
+            try {
+                supabaseLedgerRepository.fetchNigerianBanks()
+                    .onSuccess { remoteBanks ->
+                        if (remoteBanks.isNotEmpty()) {
+                            _nigerianBanks.value = remoteBanks
+                            cacheBanks(remoteBanks)
+                        }
+                    }
+                    .onFailure { err ->
+                        Log.w("RimontViewModel", "Using local bank directory fallback: ${err.message}")
+                    }
+            } finally {
+                _isLoadingBanks.value = false
+            }
+        }
+    }
+
+    fun resetBankNameResolution() {
+        bankResolveJob?.cancel()
+        bankResolveJob = null
+        _bankNameResolutionState.value = BankNameResolutionState.Idle
+    }
+
+    fun resolveBankAccountName(bankCode: String, accountNumber: String) {
+        val cleanCode = bankCode.trim()
+        val cleanAccount = accountNumber.trim()
+        if (cleanCode.isBlank() || cleanAccount.length != 10 || !cleanAccount.all { it.isDigit() }) {
+            resetBankNameResolution()
+            return
+        }
+
+        val currentVerified = _bankNameResolutionState.value as? BankNameResolutionState.Verified
+        if (currentVerified != null &&
+            currentVerified.bankCode == cleanCode &&
+            currentVerified.accountNumber == cleanAccount
+        ) {
+            return
+        }
+
+        bankResolveJob?.cancel()
+        bankResolveJob = viewModelScope.launch {
+            _bankNameResolutionState.value = BankNameResolutionState.Resolving
+            val result = supabaseLedgerRepository.resolveBankAccount(
+                bankCode = cleanCode,
+                accountNumber = cleanAccount
+            )
+            result.fold(
+                onSuccess = { resolved ->
+                    _bankNameResolutionState.value = BankNameResolutionState.Verified(
+                        accountName = resolved.accountName,
+                        accountNumber = cleanAccount,
+                        bankCode = cleanCode
+                    )
+                },
+                onFailure = { error ->
+                    _bankNameResolutionState.value = BankNameResolutionState.Error(
+                        error.message?.takeIf { it.isNotBlank() }
+                            ?: "Unable to verify recipient account name."
+                    )
+                }
+            )
+        }
     }
 
     fun initiateBankWithdrawal(
@@ -1300,7 +2437,8 @@ class RimontViewModel @JvmOverloads constructor(
         bankCode: String,
         bankName: String,
         accountNumber: String,
-        accountName: String
+        accountName: String,
+        narration: String? = null
     ) {
         if (!bankWithdrawalMutex.tryLock()) {
             Log.w("RimontViewModel", "Bank withdrawal in progress; duplicate submission rejected.")
@@ -1353,7 +2491,8 @@ class RimontViewModel @JvmOverloads constructor(
                     bankCode = cleanBankCode,
                     bankName = cleanBankName,
                     accountNumber = cleanAccountNumber,
-                    accountName = cleanAccountName
+                    accountName = cleanAccountName,
+                    narration = narration
                 )
 
                 result.fold(
@@ -1875,4 +3014,36 @@ sealed interface VirtualAccountState {
         val requestedAmountNgn: Double? = account.amount
     ) : VirtualAccountState
     data class Error(val message: String) : VirtualAccountState
+}
+
+sealed interface PasskeyRegistrationState {
+    data object Idle : PasskeyRegistrationState
+    data object Processing : PasskeyRegistrationState
+    data class Success(val message: String) : PasskeyRegistrationState
+    data class Error(val message: String) : PasskeyRegistrationState
+}
+
+sealed interface BankNameResolutionState {
+    data object Idle : BankNameResolutionState
+    data object Resolving : BankNameResolutionState
+    data class Verified(
+        val accountName: String,
+        val accountNumber: String,
+        val bankCode: String
+    ) : BankNameResolutionState
+    data class Error(val message: String) : BankNameResolutionState
+}
+
+sealed interface PinOperationState {
+    data object Idle : PinOperationState
+    data object Processing : PinOperationState
+    data class Success(val message: String) : PinOperationState
+    data class Error(val message: String) : PinOperationState
+}
+
+sealed interface P2pLookupState {
+    data object Idle : P2pLookupState
+    data object Loading : P2pLookupState
+    data class Verified(val recipient: P2pRecipientDto) : P2pLookupState
+    data class Error(val message: String) : P2pLookupState
 }

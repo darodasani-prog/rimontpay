@@ -3,6 +3,7 @@ package com.example
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.repository.*
+import com.example.security.PasskeyPromptResult
 import com.example.ui.AuthState
 import com.example.ui.RimontViewModel
 import io.github.jan.supabase.auth.OtpType
@@ -306,6 +307,118 @@ class RimontViewModelAuthTest {
         assertEquals(SupabaseAuthErrorCode.WEAK_PASSWORD, (state as AuthState.Error).code)
         assertEquals(0, fakeSupabaseAuthRepository.signUpCallCount)
     }
+
+    @Test
+    fun testSuccessfulPasskeyAuthentication() = runTest(testDispatcher) {
+        val expectedSession = SupabaseUserSession(
+            userId = "user-passkey-303",
+            email = "passkey@rimontpay.com",
+            accessToken = "passkey_access_tok",
+            refreshToken = "passkey_refresh_tok",
+            expiresAtEpochSeconds = System.currentTimeMillis() / 1000 + 3600,
+            isEmailConfirmed = true
+        )
+        fakeSupabaseAuthRepository.verifyPasskeyResult = SupabaseAuthResult.Authenticated(expectedSession)
+
+        viewModel.signInWithPasskey { _ ->
+            PasskeyPromptResult.Success("""{"id":"cred-1","type":"public-key","response":{}}""")
+        }
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val state = viewModel.authState.value
+        assertTrue("Expected AuthState.Authenticated but got $state", state is AuthState.Authenticated)
+        assertEquals("user-passkey-303", (state as AuthState.Authenticated).supabaseSession.userId)
+        assertTrue(viewModel.isSupabaseAuthenticated)
+        assertEquals(1, fakeSupabaseAuthRepository.passkeyVerifyCallCount)
+    }
+
+    @Test
+    fun testCancelledPasskeyPromptReturnsToUnauthenticated() = runTest(testDispatcher) {
+        viewModel.signInWithPasskey { _ ->
+            PasskeyPromptResult.Cancelled
+        }
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(AuthState.Unauthenticated, viewModel.authState.value)
+        assertFalse(viewModel.isSupabaseAuthenticated)
+        assertEquals(0, fakeSupabaseAuthRepository.passkeyVerifyCallCount)
+    }
+
+    @Test
+    fun testPasskeyNoCredentialFailureSurfacesActionableError() = runTest(testDispatcher) {
+        viewModel.signInWithPasskey { _ ->
+            PasskeyPromptResult.Failure(
+                code = SupabaseAuthErrorCode.PASSKEY_NO_CREDENTIAL,
+                message = "No saved passkey was found on this device."
+            )
+        }
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        val state = viewModel.authState.value
+        assertTrue("Expected AuthState.Error but got $state", state is AuthState.Error)
+        assertEquals(SupabaseAuthErrorCode.PASSKEY_NO_CREDENTIAL, (state as AuthState.Error).code)
+        assertFalse(viewModel.isSupabaseAuthenticated)
+    }
+
+    @Test
+    fun testUnifiedSignUpSavesMetadataAndDerivesAccountNumberWithoutSmsOtp() = runTest(testDispatcher) {
+        val expectedSession = SupabaseUserSession(
+            userId = "user-unified-signup-01",
+            email = "adebayo@rimontpay.com",
+            accessToken = "tok_unified_1",
+            refreshToken = "ref_unified_1",
+            expiresAtEpochSeconds = System.currentTimeMillis() / 1000 + 3600,
+            isEmailConfirmed = true,
+            phone = "+2348031234567",
+            fullName = "Adebayo Chinedu"
+        )
+        fakeSupabaseAuthRepository.signUpWithDetailsResult = SupabaseAuthResult.Authenticated(expectedSession)
+
+        viewModel.signUpUnified(
+            fullName = "Adebayo Chinedu",
+            phone = "08031234567",
+            email = "adebayo@rimontpay.com",
+            password = "StrongPassword123!"
+        )
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(1, fakeSupabaseAuthRepository.signUpWithDetailsCallCount)
+        assertEquals(0, fakeSupabaseAuthRepository.requestPhoneOtpCallCount)
+        assertEquals(0, fakeSupabaseAuthRepository.verifyPhoneOtpCallCount)
+        assertEquals("Adebayo Chinedu", fakeSupabaseAuthRepository.lastSignUpFullName)
+        assertEquals("+2348031234567", fakeSupabaseAuthRepository.lastSignUpPhone)
+        assertEquals("adebayo@rimontpay.com", fakeSupabaseAuthRepository.lastSignUpEmail)
+        assertEquals("8031234567", viewModel.rimontAccountNumber.value)
+        assertTrue(viewModel.authState.value is AuthState.Authenticated)
+        assertTrue(viewModel.isSupabaseAuthenticated)
+    }
+
+    @Test
+    fun testUnifiedSignInWithPhoneResolvesLinkedEmailWithoutSmsOtp() = runTest(testDispatcher) {
+        fakeSupabaseAuthRepository.phoneToEmailMap["+2348031234567"] = "adebayo@rimontpay.com"
+        val expectedSession = SupabaseUserSession(
+            userId = "user-unified-signin-01",
+            email = "adebayo@rimontpay.com",
+            accessToken = "tok_unified_2",
+            refreshToken = "ref_unified_2",
+            expiresAtEpochSeconds = System.currentTimeMillis() / 1000 + 3600,
+            isEmailConfirmed = true,
+            phone = "+2348031234567",
+            fullName = "Adebayo Chinedu"
+        )
+        fakeSupabaseAuthRepository.signInResult = SupabaseAuthResult.Authenticated(expectedSession)
+
+        viewModel.signInUnified("08031234567", "StrongPassword123!")
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(1, fakeSupabaseAuthRepository.resolveEmailByPhoneCallCount)
+        assertEquals("+2348031234567", fakeSupabaseAuthRepository.lastResolvedPhoneInput)
+        assertEquals(1, fakeSupabaseAuthRepository.signInCallCount)
+        assertEquals("adebayo@rimontpay.com", fakeSupabaseAuthRepository.lastSignInEmail)
+        assertEquals(0, fakeSupabaseAuthRepository.requestPhoneOtpCallCount)
+        assertTrue(viewModel.authState.value is AuthState.Authenticated)
+        assertTrue(viewModel.isSupabaseAuthenticated)
+    }
 }
 
 /**
@@ -319,22 +432,36 @@ class FakeViewModelAuthRepository : ISupabaseAuthRepository {
     var testUser: UserInfo? = null
 
     var signUpResult: SupabaseAuthResult<SupabaseUserSession>? = null
+    var signUpWithDetailsResult: SupabaseAuthResult<SupabaseUserSession>? = null
     var signInResult: SupabaseAuthResult<SupabaseUserSession>? = null
     var requestOtpResult: SupabaseAuthResult<Unit>? = null
     var verifyOtpResult: SupabaseAuthResult<SupabaseUserSession>? = null
     var requestPhoneOtpResult: SupabaseAuthResult<Unit>? = null
     var verifyPhoneOtpResult: SupabaseAuthResult<SupabaseUserSession>? = null
+    var passkeyAuthOptionsResult: PasskeyOptionsResult? = null
+    var verifyPasskeyResult: SupabaseAuthResult<SupabaseUserSession>? = null
     var refreshResult: SupabaseAuthResult<SupabaseUserSession>? = null
     var signOutResult: SupabaseSignOutResult = SupabaseSignOutResult.ServerAndLocalRevocation
+    val phoneToEmailMap = mutableMapOf<String, String>()
 
     var signUpCallCount = 0
+    var signUpWithDetailsCallCount = 0
     var signInCallCount = 0
+    var resolveEmailByPhoneCallCount = 0
     var requestOtpCallCount = 0
     var verifyOtpCallCount = 0
     var requestPhoneOtpCallCount = 0
     var verifyPhoneOtpCallCount = 0
+    var passkeyOptionsCallCount = 0
+    var passkeyVerifyCallCount = 0
     var signOutCallCount = 0
     var operationDelayMs = 0L
+
+    var lastSignUpFullName: String? = null
+    var lastSignUpPhone: String? = null
+    var lastSignUpEmail: String? = null
+    var lastSignInEmail: String? = null
+    var lastResolvedPhoneInput: String? = null
 
     override fun getCurrentSession(): SupabaseUserSession? = testSession
     override fun getCurrentUser(): UserInfo? = testUser
@@ -354,8 +481,34 @@ class FakeViewModelAuthRepository : ISupabaseAuthRepository {
         )
     }
 
+    override suspend fun signUpWithDetails(
+        fullName: String,
+        phone: String,
+        email: String,
+        password: String
+    ): SupabaseAuthResult<SupabaseUserSession> {
+        signUpWithDetailsCallCount++
+        lastSignUpFullName = fullName
+        lastSignUpPhone = phone
+        lastSignUpEmail = email
+        if (operationDelayMs > 0) delay(operationDelayMs)
+        return signUpWithDetailsResult ?: SupabaseAuthResult.Authenticated(
+            SupabaseUserSession(
+                userId = "default-unified-signup-id",
+                email = email,
+                accessToken = "access_tok",
+                refreshToken = "refresh_tok",
+                expiresAtEpochSeconds = System.currentTimeMillis() / 1000 + 3600,
+                isEmailConfirmed = true,
+                phone = phone,
+                fullName = fullName
+            )
+        )
+    }
+
     override suspend fun signInWithEmail(email: String, password: String): SupabaseAuthResult<SupabaseUserSession> {
         signInCallCount++
+        lastSignInEmail = email
         if (operationDelayMs > 0) delay(operationDelayMs)
         return signInResult ?: SupabaseAuthResult.Authenticated(
             SupabaseUserSession(
@@ -367,6 +520,39 @@ class FakeViewModelAuthRepository : ISupabaseAuthRepository {
                 isEmailConfirmed = true
             )
         )
+    }
+
+    override suspend fun resolveEmailByPhone(phoneInput: String): PhoneEmailLookupResult {
+        resolveEmailByPhoneCallCount++
+        val normalized = SupabaseAuthRepository.normalizePhoneE164(phoneInput) ?: phoneInput.trim()
+        lastResolvedPhoneInput = normalized
+        val email = phoneToEmailMap[normalized] ?: phoneToEmailMap[phoneInput.trim()]
+        return if (email != null) {
+            PhoneEmailLookupResult.Found(email)
+        } else {
+            PhoneEmailLookupResult.NotFound
+        }
+    }
+
+    override suspend fun signInWithIdentifier(
+        identifier: String,
+        password: String
+    ): SupabaseAuthResult<SupabaseUserSession> {
+        val trimmed = identifier.trim()
+        if (trimmed.contains("@")) {
+            return signInWithEmail(trimmed.lowercase(), password)
+        }
+        return when (val lookup = resolveEmailByPhone(trimmed)) {
+            is PhoneEmailLookupResult.Found -> signInWithEmail(lookup.email, password)
+            is PhoneEmailLookupResult.NotFound -> SupabaseAuthResult.Error(
+                code = SupabaseAuthErrorCode.INVALID_CREDENTIALS,
+                message = "No account matches that phone number and password."
+            )
+            is PhoneEmailLookupResult.Error -> SupabaseAuthResult.Error(
+                code = lookup.code,
+                message = lookup.message
+            )
+        }
     }
 
     override suspend fun requestEmailOtp(email: String, createUser: Boolean): SupabaseAuthResult<Unit> {
@@ -417,6 +603,48 @@ class FakeViewModelAuthRepository : ISupabaseAuthRepository {
                 isPhoneConfirmed = true
             )
         )
+    }
+
+    override suspend fun getPasskeyAuthenticationOptions(): PasskeyOptionsResult {
+        passkeyOptionsCallCount++
+        if (operationDelayMs > 0) delay(operationDelayMs)
+        return passkeyAuthOptionsResult ?: PasskeyOptionsResult.Ready(
+            challengeId = "vm-passkey-challenge-1",
+            optionsJson = """{"challenge":"dGVzdC1jaGFsbGVuZ2U","rpId":"idslagsjakkuoapejrtx.supabase.co","userVerification":"preferred"}"""
+        )
+    }
+
+    override suspend fun verifyPasskeyAuthentication(
+        challengeId: String,
+        credentialJson: String
+    ): SupabaseAuthResult<SupabaseUserSession> {
+        passkeyVerifyCallCount++
+        if (operationDelayMs > 0) delay(operationDelayMs)
+        return verifyPasskeyResult ?: SupabaseAuthResult.Authenticated(
+            SupabaseUserSession(
+                userId = "default-passkey-id",
+                email = "passkey@rimontpay.com",
+                accessToken = "access_tok",
+                refreshToken = "refresh_tok",
+                expiresAtEpochSeconds = System.currentTimeMillis() / 1000 + 3600,
+                isEmailConfirmed = true
+            )
+        )
+    }
+
+    override suspend fun getPasskeyRegistrationOptions(): PasskeyOptionsResult {
+        return PasskeyOptionsResult.Ready(
+            challengeId = "vm-passkey-reg-challenge-1",
+            optionsJson = """{"challenge":"dGVzdC1yZWctY2hhbGxlbmdl","rp":{"id":"idslagsjakkuoapejrtx.supabase.co","name":"RimontPay"}}"""
+        )
+    }
+
+    override suspend fun verifyPasskeyRegistration(
+        challengeId: String,
+        credentialJson: String,
+        friendlyName: String?
+    ): SupabaseAuthResult<Unit> {
+        return SupabaseAuthResult.OtpSent(message = "Passkey registered successfully.")
     }
 
     override suspend fun signOut(): Result<Unit> {

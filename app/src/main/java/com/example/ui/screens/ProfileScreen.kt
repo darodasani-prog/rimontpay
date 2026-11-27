@@ -34,7 +34,14 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.layout.ContentScale
+import android.os.Build
+import androidx.fragment.app.FragmentActivity
 import com.example.data.UserProfile
+import com.example.security.BiometricHardwareStatus
+import com.example.security.BiometricHelper
+import com.example.security.PasskeyHelper
+import com.example.security.PasskeyHelper.findActivity
+import com.example.ui.PasskeyRegistrationState
 import com.example.ui.RimontViewModel
 import com.example.ui.theme.*
 import kotlinx.coroutines.delay
@@ -52,9 +59,86 @@ fun ProfileScreen(
     val userProfile by viewModel.userProfile.collectAsState()
     val isDarkTheme by viewModel.isDarkTheme.collectAsState()
     val notifPrefs by viewModel.notificationPreferences.collectAsState()
+    val passkeyRegistrationState by viewModel.passkeyRegistrationState.collectAsState()
+    val hasTransactionPin by viewModel.hasTransactionPin.collectAsState()
+    val fingerprintLoginEnabled by viewModel.fingerprintLoginEnabled.collectAsState()
+    val fingerprintTransferEnabled by viewModel.fingerprintTransferEnabled.collectAsState()
+    val fragmentActivity = remember(context) { context.findActivity() as? FragmentActivity }
+
+    LaunchedEffect(passkeyRegistrationState) {
+        when (val state = passkeyRegistrationState) {
+            is PasskeyRegistrationState.Success -> {
+                Toast.makeText(context, state.message, Toast.LENGTH_LONG).show()
+                viewModel.resetPasskeyRegistrationState()
+            }
+            is PasskeyRegistrationState.Error -> {
+                Toast.makeText(context, state.message, Toast.LENGTH_LONG).show()
+                viewModel.resetPasskeyRegistrationState()
+            }
+            else -> Unit
+        }
+    }
 
     var showKycDialog by remember { mutableStateOf(false) }
     var showChatDialog by remember { mutableStateOf(false) }
+    var showChangePinSheet by remember { mutableStateOf(false) }
+    var showCreatePinSheet by remember { mutableStateOf(false) }
+    var securityBannerMessage by remember { mutableStateOf<String?>(null) }
+    var showBiometricEnrollDialog by remember { mutableStateOf(false) }
+    var biometricUnavailableReason by remember { mutableStateOf("") }
+    var biometricAllowOpenSettings by remember { mutableStateOf(false) }
+
+    fun verifyFingerprintThenSave(onVerified: () -> Unit) {
+        when (BiometricHelper.checkStrongBiometricStatus(context)) {
+            BiometricHardwareStatus.AVAILABLE -> {
+                val host = fragmentActivity
+                if (host == null) {
+                    biometricUnavailableReason = "Unable to access biometric authentication prompt in this screen."
+                    biometricAllowOpenSettings = false
+                    showBiometricEnrollDialog = true
+                    return
+                }
+                BiometricHelper.showStrongBiometricPrompt(
+                    activity = host,
+                    title = "Verify Fingerprint",
+                    subtitle = "Scan your fingerprint to activate biometric security on RimontPay",
+                    negativeButtonText = "Cancel",
+                    onSuccess = { onVerified() },
+                    onError = { errorCode, err ->
+                        val isCancel = errorCode == androidx.biometric.BiometricPrompt.ERROR_USER_CANCELED ||
+                            errorCode == androidx.biometric.BiometricPrompt.ERROR_CANCELED ||
+                            errorCode == androidx.biometric.BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                        if (!isCancel) {
+                            Toast.makeText(context, err.toString(), Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onFailed = {
+                        Toast.makeText(
+                            context,
+                            "Fingerprint not recognized. Please try again.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                )
+            }
+            BiometricHardwareStatus.NONE_ENROLLED -> {
+                biometricUnavailableReason =
+                    "No fingerprint is enrolled on this device yet. Please enroll a fingerprint in Android Settings first."
+                biometricAllowOpenSettings = true
+                showBiometricEnrollDialog = true
+            }
+            BiometricHardwareStatus.HARDWARE_UNAVAILABLE -> {
+                biometricUnavailableReason = "Fingerprint hardware is currently unavailable on this device."
+                biometricAllowOpenSettings = false
+                showBiometricEnrollDialog = true
+            }
+            BiometricHardwareStatus.UNSUPPORTED -> {
+                biometricUnavailableReason = "Strong fingerprint authentication is not supported on this device."
+                biometricAllowOpenSettings = false
+                showBiometricEnrollDialog = true
+            }
+        }
+    }
 
     // KYC form input states
     var bvnInput by remember { mutableStateOf("") }
@@ -209,7 +293,54 @@ fun ProfileScreen(
                 item {
                     Text("Security Preferences", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Spacer(modifier = Modifier.height(8.dp))
-                    
+
+                    AnimatedVisibility(visible = !securityBannerMessage.isNullOrBlank()) {
+                        Card(
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = NeonEmerald.copy(alpha = 0.14f)),
+                            border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                                .testTag("security_settings_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                    Icon(
+                                        imageVector = Icons.Default.CheckCircle,
+                                        contentDescription = null,
+                                        tint = NeonEmerald,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = securityBannerMessage.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { securityBannerMessage = null },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Dismiss",
+                                        tint = Color.White.copy(alpha = 0.7f),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -217,12 +348,158 @@ fun ProfileScreen(
                             .background(GlassySlate)
                             .border(1.dp, Color(0xFF232D4B), RoundedCornerShape(18.dp))
                     ) {
+                        val registeringPasskey = passkeyRegistrationState is PasskeyRegistrationState.Processing
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !registeringPasskey) {
+                                    viewModel.registerPasskey(
+                                        friendlyName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+                                    ) { optionsJson ->
+                                        PasskeyHelper.createPasskey(context, optionsJson)
+                                    }
+                                }
+                                .padding(horizontal = 20.dp, vertical = 16.dp)
+                                .testTag("register_passkey_row"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Key,
+                                    contentDescription = "Register Passkey",
+                                    tint = NeonEmerald,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                                Spacer(modifier = Modifier.width(16.dp))
+                                Column {
+                                    Text(
+                                        text = "Register Passkey",
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White
+                                    )
+                                    Text(
+                                        text = if (registeringPasskey) {
+                                            "Setting up biometric passkey..."
+                                        } else {
+                                            "Save a passwordless passkey on this device"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.6f)
+                                    )
+                                }
+                            }
+                            if (registeringPasskey) {
+                                CircularProgressIndicator(
+                                    color = NeonEmerald,
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.ChevronRight,
+                                    contentDescription = null,
+                                    tint = NeonEmerald
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = Color(0xFF232D4B))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    securityBannerMessage = null
+                                    if (hasTransactionPin == true) {
+                                        showChangePinSheet = true
+                                    } else {
+                                        showCreatePinSheet = true
+                                    }
+                                }
+                                .padding(horizontal = 20.dp, vertical = 16.dp)
+                                .testTag("change_transaction_pin_row"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Pin,
+                                    contentDescription = "Transaction PIN",
+                                    tint = NeonCyan,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                                Spacer(modifier = Modifier.width(16.dp))
+                                Column {
+                                    Text(
+                                        text = if (hasTransactionPin == true) {
+                                            "Change Transaction PIN"
+                                        } else {
+                                            "Set 4-Digit Transaction PIN"
+                                        },
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White
+                                    )
+                                    Text(
+                                        text = if (hasTransactionPin == true) {
+                                            "Update your server-verified 4-digit transfer PIN"
+                                        } else {
+                                            "Create your 4-digit PIN to authorize transfers"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.6f)
+                                    )
+                                }
+                            }
+                            Icon(
+                                imageVector = Icons.Default.ChevronRight,
+                                contentDescription = null,
+                                tint = NeonCyan
+                            )
+                        }
+                        HorizontalDivider(color = Color(0xFF232D4B))
                         SettingsToggleRow(
-                            label = "Biometric Instant Login",
-                            subtitle = "Face ID or Fingerprint authentication",
+                            label = "Fingerprint Login",
+                            subtitle = "Unlock RimontPay on launch & lock screen with fingerprint",
                             icon = Icons.Default.Fingerprint,
-                            checked = userProfile?.isBiometricsEnabled ?: false,
-                            onCheckedChange = { viewModel.setBiometricsEnabled(it) }
+                            checked = fingerprintLoginEnabled,
+                            onCheckedChange = { enable ->
+                                if (enable) {
+                                    verifyFingerprintThenSave {
+                                        viewModel.setFingerprintLoginEnabled(true)
+                                        securityBannerMessage = "Fingerprint Login enabled."
+                                        Toast.makeText(context, "Fingerprint Login enabled", Toast.LENGTH_SHORT).show()
+                                    }
+                                } else {
+                                    viewModel.setFingerprintLoginEnabled(false)
+                                    securityBannerMessage = "Fingerprint Login disabled."
+                                }
+                            },
+                            testTag = "fingerprint_login_toggle"
+                        )
+                        HorizontalDivider(color = Color(0xFF232D4B))
+                        SettingsToggleRow(
+                            label = "Fingerprint for Transfers",
+                            subtitle = "Authorize bank transfers instantly with your fingerprint",
+                            icon = Icons.Default.VerifiedUser,
+                            checked = fingerprintTransferEnabled,
+                            onCheckedChange = { enable ->
+                                if (enable) {
+                                    verifyFingerprintThenSave {
+                                        viewModel.setFingerprintTransferEnabled(true)
+                                        securityBannerMessage = "Fingerprint for Transfers enabled."
+                                        Toast.makeText(context, "Fingerprint transfer authorization enabled", Toast.LENGTH_SHORT).show()
+                                    }
+                                } else {
+                                    viewModel.setFingerprintTransferEnabled(false)
+                                    securityBannerMessage = "Fingerprint for Transfers disabled."
+                                }
+                            },
+                            testTag = "fingerprint_transfer_toggle"
                         )
                         HorizontalDivider(color = Color(0xFF232D4B))
                         SettingsToggleRow(
@@ -523,6 +800,76 @@ fun ProfileScreen(
             onDismiss = { showChatDialog = false }
         )
     }
+
+    if (showChangePinSheet) {
+        ChangeTransactionPinSheet(
+            viewModel = viewModel,
+            onSuccess = { msg ->
+                showChangePinSheet = false
+                securityBannerMessage = msg
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            },
+            onDismiss = { showChangePinSheet = false }
+        )
+    }
+
+    if (showCreatePinSheet) {
+        CreateTransactionPinBottomSheet(
+            viewModel = viewModel,
+            onPinCreated = {
+                showCreatePinSheet = false
+                val msg = "4-digit Transaction PIN created."
+                securityBannerMessage = msg
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            },
+            onDismiss = { showCreatePinSheet = false }
+        )
+    }
+
+    if (showBiometricEnrollDialog) {
+        AlertDialog(
+            onDismissRequest = { showBiometricEnrollDialog = false },
+            containerColor = DarkSurface,
+            title = {
+                Text(
+                    text = "Fingerprint Setup Required",
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+            },
+            text = {
+                Text(
+                    text = biometricUnavailableReason,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White.copy(alpha = 0.78f)
+                )
+            },
+            confirmButton = {
+                if (biometricAllowOpenSettings) {
+                    Button(
+                        onClick = {
+                            showBiometricEnrollDialog = false
+                            BiometricHelper.openBiometricEnrollSettings(context)
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald)
+                    ) {
+                        Text("Open Android Settings", color = Color.Black, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    TextButton(onClick = { showBiometricEnrollDialog = false }) {
+                        Text("OK", color = NeonEmerald, fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            dismissButton = {
+                if (biometricAllowOpenSettings) {
+                    TextButton(onClick = { showBiometricEnrollDialog = false }) {
+                        Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+                    }
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -531,7 +878,8 @@ fun SettingsToggleRow(
     subtitle: String,
     icon: ImageVector,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    testTag: String? = null
 ) {
     Row(
         modifier = Modifier
@@ -556,7 +904,8 @@ fun SettingsToggleRow(
                 checkedTrackColor = NeonEmerald,
                 uncheckedThumbColor = Color.White.copy(alpha = 0.4f),
                 uncheckedTrackColor = Color.Black
-            )
+            ),
+            modifier = if (testTag != null) Modifier.testTag(testTag) else Modifier
         )
     }
 }

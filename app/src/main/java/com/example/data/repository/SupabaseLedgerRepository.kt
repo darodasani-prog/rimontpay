@@ -7,11 +7,14 @@ import com.example.data.TransactionItem
 import com.example.data.UserProfile
 import com.example.data.Wallet
 import com.example.data.network.RimontSupabaseClient
+import com.example.security.TransactionPinValidator
+import com.example.util.P2pIdentifierUtils
 import io.github.jan.supabase.SupabaseClient
 import io.github.jan.supabase.auth.auth
 import io.github.jan.supabase.exceptions.RestException
 import io.github.jan.supabase.postgrest.exception.PostgrestRestException
 import io.github.jan.supabase.postgrest.postgrest
+import io.github.jan.supabase.postgrest.query.Columns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -21,6 +24,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.doubleOrNull
@@ -40,7 +44,26 @@ data class SupabaseProfileDto(
     @SerialName("full_name") val fullName: String? = null,
     @SerialName("phone_number") val phoneNumber: String? = null,
     @SerialName("kyc_tier") val kycTier: String = "TIER_0",
-    @SerialName("account_status") val accountStatus: String = "ACTIVE"
+    @SerialName("account_status") val accountStatus: String = "ACTIVE",
+    @SerialName("has_transaction_pin") val hasTransactionPin: Boolean = false,
+    @SerialName("rimont_account_number") val rimontAccountNumber: String? = null,
+    @SerialName("username_tag") val usernameTag: String? = null
+)
+
+@Serializable
+data class RimontIdentityDto(
+    @SerialName("user_id") val userId: String = "",
+    @SerialName("full_name") val fullName: String? = null,
+    @SerialName("phone_number") val phoneNumber: String? = null,
+    @SerialName("email") val email: String? = null,
+    @SerialName("rimont_account_number") val rimontAccountNumber: String = "",
+    @SerialName("username_tag") val usernameTag: String? = null
+)
+
+data class CloudAccountSyncResult(
+    val hasTransactionPin: Boolean = false,
+    val rimontAccountNumber: String = "",
+    val usernameTag: String? = null
 )
 
 @Serializable
@@ -75,6 +98,24 @@ data class TransferRecipientDto(
 )
 
 @Serializable
+data class P2pRecipientDto(
+    @SerialName("recipient_user_id") val recipientUserId: String,
+    @SerialName("full_name") val fullName: String = "",
+    @SerialName("rimont_account_number") val rimontAccountNumber: String = "",
+    @SerialName("username_tag") val usernameTag: String? = null,
+    @SerialName("phone_e164") val phoneE164: String = "",
+    @SerialName("email_masked") val emailMasked: String? = null,
+    @SerialName("avatar_initials") val avatarInitials: String = ""
+) {
+    val resolvedInitials: String
+        get() = avatarInitials.takeIf { it.isNotBlank() }
+            ?: P2pIdentifierUtils.computeAvatarInitials(fullName)
+
+    val formattedTag: String?
+        get() = usernameTag?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }?.let { "@$it" }
+}
+
+@Serializable
 data class P2pTransferResultDto(
     @SerialName("journal_id") val journalId: String,
     @SerialName("recipient_user_id") val recipientUserId: String = "",
@@ -82,6 +123,21 @@ data class P2pTransferResultDto(
     @SerialName("amount_transferred") val amountTransferred: Double,
     @SerialName("fee_charged") val feeCharged: Double = 0.0,
     @SerialName("new_available_balance") val newAvailableBalance: Double
+)
+
+@Serializable
+data class P2pInstantTransferResultDto(
+    @SerialName("journal_id") val journalId: String,
+    @SerialName("reference") val reference: String = "",
+    @SerialName("recipient_user_id") val recipientUserId: String = "",
+    @SerialName("recipient_name") val recipientName: String? = null,
+    @SerialName("recipient_account_number") val recipientAccountNumber: String = "",
+    @SerialName("recipient_username_tag") val recipientUsernameTag: String? = null,
+    @SerialName("recipient_phone") val recipientPhone: String = "",
+    @SerialName("amount_transferred") val amountTransferred: Double,
+    @SerialName("fee_charged") val feeCharged: Double = 0.0,
+    @SerialName("new_available_balance") val newAvailableBalance: Double,
+    @SerialName("created_at") val createdAt: String? = null
 )
 
 @Serializable
@@ -171,19 +227,73 @@ data class VtuOrderRecord(
     @SerialName("created_at") val createdAt: String = ""
 )
 
+@Serializable
 data class NigerianBankOption(
     val code: String,
-    val name: String
+    val name: String,
+    val id: Long? = null
+)
+
+@Serializable
+data class BankAccountResolveResponse(
+    @SerialName("status") val status: String = "",
+    @SerialName("account_number") val accountNumber: String = "",
+    @SerialName("account_name") val accountName: String = "",
+    @SerialName("bank_code") val bankCode: String = ""
 )
 
 val NIGERIAN_CBN_BANKS = listOf(
-    NigerianBankOption("058", "GTBank"),
     NigerianBankOption("999992", "OPay"),
+    NigerianBankOption("999991", "PalmPay"),
+    NigerianBankOption("50515", "Moniepoint MFB"),
     NigerianBankOption("50211", "Kuda Bank"),
-    NigerianBankOption("033", "UBA"),
+    NigerianBankOption("058", "GTBank"),
     NigerianBankOption("044", "Access Bank"),
+    NigerianBankOption("033", "United Bank for Africa (UBA)"),
     NigerianBankOption("057", "Zenith Bank"),
-    NigerianBankOption("011", "First Bank")
+    NigerianBankOption("011", "First Bank of Nigeria"),
+    NigerianBankOption("063", "Access Bank (Diamond)"),
+    NigerianBankOption("023", "Citibank Nigeria"),
+    NigerianBankOption("050", "Ecobank Nigeria"),
+    NigerianBankOption("070", "Fidelity Bank"),
+    NigerianBankOption("214", "First City Monument Bank (FCMB)"),
+    NigerianBankOption("103", "Globus Bank"),
+    NigerianBankOption("301", "Jaiz Bank"),
+    NigerianBankOption("082", "Keystone Bank"),
+    NigerianBankOption("303", "Lotus Bank"),
+    NigerianBankOption("104", "Parallex Bank"),
+    NigerianBankOption("076", "Polaris Bank"),
+    NigerianBankOption("105", "PremiumTrust Bank"),
+    NigerianBankOption("101", "Providus Bank"),
+    NigerianBankOption("106", "Signature Bank"),
+    NigerianBankOption("221", "Stanbic IBTC Bank"),
+    NigerianBankOption("068", "Standard Chartered Bank"),
+    NigerianBankOption("232", "Sterling Bank"),
+    NigerianBankOption("100", "SunTrust Bank"),
+    NigerianBankOption("302", "TAJ Bank"),
+    NigerianBankOption("102", "Titan Trust Bank"),
+    NigerianBankOption("032", "Union Bank of Nigeria"),
+    NigerianBankOption("215", "Unity Bank"),
+    NigerianBankOption("035", "Wema Bank (ALAT)"),
+    NigerianBankOption("120001", "9mobile 9Payment Service Bank (9PSB)"),
+    NigerianBankOption("120004", "Airtel Smartcash PSB"),
+    NigerianBankOption("120002", "HopePSB"),
+    NigerianBankOption("120003", "MTN MoMo PSB"),
+    NigerianBankOption("565", "Carbon"),
+    NigerianBankOption("50171", "FairMoney Microfinance Bank"),
+    NigerianBankOption("090110", "VFD Microfinance Bank (VBank)"),
+    NigerianBankOption("50746", "Sparkle Microfinance Bank"),
+    NigerianBankOption("51251", "Mint-Finex MFB (Mintyn)"),
+    NigerianBankOption("50926", "Rubies MFB"),
+    NigerianBankOption("50823", "Eyowo"),
+    NigerianBankOption("50563", "Safe Haven Microfinance Bank"),
+    NigerianBankOption("50870", "Dot Microfinance Bank"),
+    NigerianBankOption("51314", "Renmoney MFB"),
+    NigerianBankOption("50126", "Paga"),
+    NigerianBankOption("51297", "Raven Bank"),
+    NigerianBankOption("559", "Coronation Merchant Bank"),
+    NigerianBankOption("501", "FSDH Merchant Bank"),
+    NigerianBankOption("402", "Abbey Mortgage Bank")
 )
 
 /**
@@ -216,7 +326,7 @@ class SupabaseLedgerRepository(
             .build()
     }
 
-    suspend fun syncAccountFromCloud(session: SupabaseUserSession): Result<Unit> = withContext(Dispatchers.IO) {
+    suspend fun syncAccountFromCloud(session: SupabaseUserSession): Result<CloudAccountSyncResult> = withContext(Dispatchers.IO) {
         val verifiedUserId = try {
             AccountOwnershipBoundary.validateUserId(session.userId, session.userId)
         } catch (e: Exception) {
@@ -224,10 +334,21 @@ class SupabaseLedgerRepository(
         }
 
         try {
-            // 1. Fetch authoritative profile row from public.profiles (protected by RLS)
-            val remoteProfile = try {
+            // 1. Fetch authoritative profile row from public.profiles (safe columns only; never query PIN hashes)
+            var remoteProfile = try {
                 supabaseClient.postgrest["profiles"]
-                    .select {
+                    .select(
+                        columns = Columns.list(
+                            "user_id",
+                            "full_name",
+                            "phone_number",
+                            "kyc_tier",
+                            "account_status",
+                            "has_transaction_pin",
+                            "rimont_account_number",
+                            "username_tag"
+                        )
+                    ) {
                         filter {
                             eq("user_id", verifiedUserId)
                         }
@@ -235,22 +356,82 @@ class SupabaseLedgerRepository(
                     .decodeList<SupabaseProfileDto>()
                     .firstOrNull()
             } catch (e: Exception) {
-                Log.w("SupabaseLedgerRepo", "Profile select warning: ${e.message}")
-                null
+                Log.w("SupabaseLedgerRepo", "Profile select with Sprint 3 columns warning: ${e.message}")
+                try {
+                    supabaseClient.postgrest["profiles"]
+                        .select(
+                            columns = Columns.list(
+                                "user_id",
+                                "full_name",
+                                "phone_number",
+                                "kyc_tier",
+                                "account_status",
+                                "has_transaction_pin"
+                            )
+                        ) {
+                            filter {
+                                eq("user_id", verifiedUserId)
+                            }
+                        }
+                        .decodeList<SupabaseProfileDto>()
+                        .firstOrNull()
+                } catch (pinFallbackErr: Exception) {
+                    Log.w("SupabaseLedgerRepo", "Profile select with PIN flag warning: ${pinFallbackErr.message}")
+                    try {
+                        supabaseClient.postgrest["profiles"]
+                            .select(
+                                columns = Columns.list(
+                                    "user_id",
+                                    "full_name",
+                                    "phone_number",
+                                    "kyc_tier",
+                                    "account_status"
+                                )
+                            ) {
+                                filter {
+                                    eq("user_id", verifiedUserId)
+                                }
+                            }
+                            .decodeList<SupabaseProfileDto>()
+                            .firstOrNull()
+                    } catch (fallbackErr: Exception) {
+                        Log.w("SupabaseLedgerRepo", "Profile fallback select warning: ${fallbackErr.message}")
+                        null
+                    }
+                }
+            }
+
+            // Ensure server-side 10-digit RimontPay account number and phone metadata exist
+            var ensuredIdentity: RimontIdentityDto? = null
+            if (remoteProfile?.rimontAccountNumber.isNullOrBlank() || remoteProfile?.phoneNumber.isNullOrBlank()) {
+                ensuredIdentity = try {
+                    val rpcRes = supabaseClient.postgrest.rpc("ensure_my_rimont_identity")
+                    decodeListOrSingle<RimontIdentityDto>(rpcRes.data).firstOrNull()
+                } catch (_: Exception) {
+                    null
+                }
             }
 
             val existingLocalProfile = userProfileDao.getUserProfileSnapshot(verifiedUserId)
+            val resolvedPhone = ensuredIdentity?.phoneNumber?.takeIf { it.isNotBlank() }
+                ?: remoteProfile?.phoneNumber?.takeIf { it.isNotBlank() }
+                ?: session.phone
+                ?: existingLocalProfile?.phoneNumber
+                ?: ""
+
             val mergedProfile = (existingLocalProfile ?: UserProfile(userId = verifiedUserId)).copy(
                 userId = verifiedUserId,
-                fullName = remoteProfile?.fullName?.takeIf { it.isNotBlank() }
+                fullName = ensuredIdentity?.fullName?.takeIf { it.isNotBlank() }
+                    ?: remoteProfile?.fullName?.takeIf { it.isNotBlank() }
+                    ?: session.fullName?.takeIf { it.isNotBlank() }
                     ?: existingLocalProfile?.fullName?.takeIf { it.isNotBlank() }
                     ?: session.email?.substringBefore("@")
                     ?: "RimontPay User",
-                phoneNumber = remoteProfile?.phoneNumber?.takeIf { it.isNotBlank() }
-                    ?: session.phone
-                    ?: existingLocalProfile?.phoneNumber
+                phoneNumber = resolvedPhone,
+                email = ensuredIdentity?.email?.takeIf { it.isNotBlank() }
+                    ?: session.email
+                    ?: existingLocalProfile?.email
                     ?: "",
-                email = session.email ?: existingLocalProfile?.email ?: "",
                 kycVerified = (remoteProfile?.kycTier != null && remoteProfile.kycTier != "TIER_0")
                     || (existingLocalProfile?.kycVerified == true),
                 hasCompletedOnboarding = true,
@@ -258,18 +439,34 @@ class SupabaseLedgerRepository(
             )
             userProfileDao.insertUserProfile(mergedProfile)
 
+            val resolvedRimontAccountNumber = ensuredIdentity?.rimontAccountNumber?.takeIf { it.length == 10 }
+                ?: remoteProfile?.rimontAccountNumber?.takeIf { it.length == 10 }
+                ?: P2pIdentifierUtils.deriveFallbackRimontAccountNumber(resolvedPhone, verifiedUserId)
+
+            val resolvedUsernameTag = (ensuredIdentity?.usernameTag ?: remoteProfile?.usernameTag)
+                ?.trim()
+                ?.removePrefix("@")
+                ?.takeIf { it.isNotBlank() }
+
             // 2. Fetch authoritative wallet summary via SECURITY DEFINER RPC
-            val summaries = supabaseClient.postgrest
-                .rpc("get_my_wallet_summary")
-                .decodeList<WalletSummaryDto>()
+            val summaries = try {
+                supabaseClient.postgrest
+                    .rpc("get_my_wallet_summary")
+                    .decodeList<WalletSummaryDto>()
+            } catch (e: Exception) {
+                Log.w("SupabaseLedgerRepo", "Wallet summary RPC warning: ${e.message}")
+                emptyList()
+            }
 
             val ngnWallet = summaries.firstOrNull { it.currency.equals("NGN", ignoreCase = true) }
             val existingLocalWallet = walletDao.getWalletSnapshot(verifiedUserId)
 
             val authoritativeWallet = (existingLocalWallet ?: Wallet(userId = verifiedUserId)).copy(
                 userId = verifiedUserId,
-                balance = ngnWallet?.availableBalance ?: 0.0,
+                balance = ngnWallet?.availableBalance ?: existingLocalWallet?.balance ?: 0.0,
                 currency = "₦",
+                accountNumber = resolvedRimontAccountNumber,
+                bankName = "RimontPay Wallet",
                 lastSyncedTimestamp = System.currentTimeMillis(),
                 isAuthoritative = true,
                 ledgerStatus = ngnWallet?.status ?: "ACTIVE"
@@ -320,11 +517,18 @@ class SupabaseLedgerRepository(
                 transactionDao.insertTransactions(mappedItems)
             }
 
+            val hasPin = remoteProfile?.hasTransactionPin ?: false
             Log.i(
                 "SupabaseLedgerRepo",
-                "Authoritative ledger sync complete for user $verifiedUserId (NGN available=${authoritativeWallet.balance})"
+                "Authoritative ledger sync complete for user $verifiedUserId (NGN available=${authoritativeWallet.balance}, acct=$resolvedRimontAccountNumber, hasPin=$hasPin)"
             )
-            Result.success(Unit)
+            Result.success(
+                CloudAccountSyncResult(
+                    hasTransactionPin = hasPin,
+                    rimontAccountNumber = resolvedRimontAccountNumber,
+                    usernameTag = resolvedUsernameTag
+                )
+            )
         } catch (e: Exception) {
             Log.e("SupabaseLedgerRepo", "Authoritative ledger sync failed: ${e.message}", e)
             Result.failure(e)
@@ -429,6 +633,173 @@ class SupabaseLedgerRepository(
         }
     }
 
+    suspend fun lookupP2pRecipient(identifier: String): Result<P2pRecipientDto?> =
+        withContext(Dispatchers.IO) {
+            val cleanIdentifier = P2pIdentifierUtils.normalizeIdentifierForLookup(identifier)
+            if (cleanIdentifier.isBlank()) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("Enter a RimontPay account number, phone number, email, or @username.")
+                )
+            }
+
+            try {
+                val response = supabaseClient.postgrest
+                    .rpc(
+                        function = "lookup_p2p_recipient",
+                        parameters = buildJsonObject {
+                            put("p_identifier", cleanIdentifier)
+                        }
+                    )
+                val matches = decodeListOrSingle<P2pRecipientDto>(response.data)
+                val matched = matches.firstOrNull()
+                return@withContext Result.success(
+                    matched?.copy(
+                        rimontAccountNumber = matched.rimontAccountNumber.ifBlank {
+                            P2pIdentifierUtils.deriveFallbackRimontAccountNumber(matched.phoneE164, matched.recipientUserId)
+                        }
+                    )
+                )
+            } catch (e: Exception) {
+                val raw = e.message.orEmpty()
+                if (raw.contains("RECIPIENT_NOT_FOUND", ignoreCase = true)) {
+                    return@withContext Result.success(null)
+                }
+                // Backwards compatibility if remote DB has not pushed Sprint 3 migration yet and input is a phone number
+                val isMissingRpc = raw.contains("PGRST202", ignoreCase = true) ||
+                    raw.contains("Could not find the function", ignoreCase = true)
+                val fallbackPhone = SupabaseAuthRepository.normalizePhoneE164(cleanIdentifier)
+                if (isMissingRpc && fallbackPhone != null) {
+                    return@withContext lookupTransferRecipient(fallbackPhone).map { legacy ->
+                        legacy?.let {
+                            val name = it.fullName?.takeIf { n -> n.isNotBlank() } ?: it.phoneE164
+                            P2pRecipientDto(
+                                recipientUserId = it.recipientUserId,
+                                fullName = name,
+                                rimontAccountNumber = P2pIdentifierUtils.deriveFallbackRimontAccountNumber(
+                                    it.phoneE164,
+                                    it.recipientUserId
+                                ),
+                                usernameTag = null,
+                                phoneE164 = it.phoneE164,
+                                emailMasked = null,
+                                avatarInitials = P2pIdentifierUtils.computeAvatarInitials(name)
+                            )
+                        }
+                    }
+                }
+                Log.e("SupabaseLedgerRepo", "lookupP2pRecipient failed: $raw", e)
+                return@withContext Result.failure(IllegalStateException(mapTransferErrorMessage(e), e))
+            }
+        }
+
+    suspend fun transferP2pInstant(
+        recipientIdentifier: String,
+        amount: Double,
+        narration: String?,
+        idempotencyKey: String,
+        pinOrBiometricVerified: Boolean,
+        fallbackRecipientPhone: String? = null
+    ): Result<P2pInstantTransferResultDto> = withContext(Dispatchers.IO) {
+        val cleanIdentifier = P2pIdentifierUtils.normalizeIdentifierForLookup(recipientIdentifier)
+        if (cleanIdentifier.isBlank()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Please select or enter a valid RimontPay recipient.")
+            )
+        }
+        if (amount <= 0.0 || amount.isNaN() || amount.isInfinite()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Please enter a valid transfer amount greater than ₦0.00.")
+            )
+        }
+        if (idempotencyKey.isBlank()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Missing idempotency key for transfer submission.")
+            )
+        }
+        if (!pinOrBiometricVerified) {
+            return@withContext Result.failure(
+                IllegalStateException("Transfer must be authorized via Fingerprint or 4-digit PIN.")
+            )
+        }
+
+        try {
+            val response = supabaseClient.postgrest
+                .rpc(
+                    function = "transfer_p2p_instant",
+                    parameters = buildJsonObject {
+                        put("recipient_identifier", cleanIdentifier)
+                        put("amount", amount)
+                        put("narration", narration?.trim()?.takeIf { it.isNotBlank() })
+                        put("idempotency_key", idempotencyKey)
+                        put("pin_or_biometric_verified", true)
+                    }
+                )
+            val parsedRows = decodeListOrSingle<P2pInstantTransferResultDto>(response.data)
+            val result = parsedRows.firstOrNull()
+                ?: return@withContext Result.failure(
+                    IllegalStateException("Empty response returned by transfer_p2p_instant.")
+                )
+            return@withContext Result.success(
+                result.copy(
+                    reference = result.reference.ifBlank {
+                        "RP-P2P-${result.journalId.take(8).uppercase()}"
+                    }
+                )
+            )
+        } catch (e: Exception) {
+            val raw = e.message.orEmpty()
+            val isMissingRpc = raw.contains("PGRST202", ignoreCase = true) ||
+                raw.contains("Could not find the function", ignoreCase = true)
+            val fallbackPhone = fallbackRecipientPhone?.let { SupabaseAuthRepository.normalizePhoneE164(it) }
+                ?: SupabaseAuthRepository.normalizePhoneE164(cleanIdentifier)
+            if (isMissingRpc && fallbackPhone != null) {
+                return@withContext sendNgnP2pTransfer(
+                    recipientPhone = fallbackPhone,
+                    amount = amount,
+                    idempotencyKey = idempotencyKey,
+                    narration = narration
+                ).map { legacy ->
+                    P2pInstantTransferResultDto(
+                        journalId = legacy.journalId,
+                        reference = "RP-P2P-${legacy.journalId.take(8).uppercase()}",
+                        recipientUserId = legacy.recipientUserId,
+                        recipientName = legacy.recipientName,
+                        recipientAccountNumber = P2pIdentifierUtils.deriveFallbackRimontAccountNumber(
+                            fallbackPhone,
+                            legacy.recipientUserId
+                        ),
+                        recipientPhone = fallbackPhone,
+                        amountTransferred = legacy.amountTransferred,
+                        feeCharged = legacy.feeCharged,
+                        newAvailableBalance = legacy.newAvailableBalance
+                    )
+                }
+            }
+            val mappedMessage = mapTransferErrorMessage(e)
+            Log.e("SupabaseLedgerRepo", "transferP2pInstant failed: $mappedMessage", e)
+            return@withContext Result.failure(IllegalStateException(mappedMessage, e))
+        }
+    }
+
+    suspend fun setUsernameTag(tag: String): Result<String> = withContext(Dispatchers.IO) {
+        val cleanTag = P2pIdentifierUtils.normalizeUsernameTag(tag)
+            ?: return@withContext Result.failure(
+                IllegalArgumentException("Username must be 3–24 characters using letters, numbers, or underscores.")
+            )
+        try {
+            supabaseClient.postgrest.rpc(
+                function = "set_username_tag",
+                parameters = buildJsonObject {
+                    put("p_tag", cleanTag)
+                }
+            )
+            Result.success(cleanTag)
+        } catch (e: Exception) {
+            val mapped = mapTransferErrorMessage(e)
+            Result.failure(IllegalStateException(mapped, e))
+        }
+    }
+
     private inline fun <reified T> decodeListOrSingle(rawBody: String): List<T> {
         val trimmed = rawBody.trim()
         if (trimmed.isBlank()) return emptyList()
@@ -455,10 +826,16 @@ class SupabaseLedgerRepository(
 
         return when {
             combinedRaw.contains("RECIPIENT_NOT_FOUND", ignoreCase = true) ->
-                "Recipient not found. Confirm the phone number is registered on RimontPay."
+                "Recipient not found. Check the account number, phone, email, or @username."
             combinedRaw.contains("SELF_TRANSFER_NOT_ALLOWED", ignoreCase = true) ||
                 combinedRaw.contains("SELF_TRANSFER_PROHIBITED", ignoreCase = true) ->
                 "You cannot transfer money to your own RimontPay wallet."
+            combinedRaw.contains("USERNAME_TAKEN", ignoreCase = true) ->
+                "That @username tag is already taken. Try another one."
+            combinedRaw.contains("INVALID_USERNAME_TAG", ignoreCase = true) ->
+                "Username must be 3–24 characters using letters, numbers, or underscores."
+            combinedRaw.contains("AUTHORIZATION_REQUIRED", ignoreCase = true) ->
+                "Transfer must be authorized via Fingerprint or 4-digit PIN."
             combinedRaw.contains("INSUFFICIENT_FUNDS", ignoreCase = true) ->
                 "Insufficient wallet balance for this transfer."
             combinedRaw.contains("INVALID_AMOUNT", ignoreCase = true) ->
@@ -653,12 +1030,14 @@ class SupabaseLedgerRepository(
         bankCode: String,
         bankName: String,
         accountNumber: String,
-        accountName: String
+        accountName: String,
+        narration: String? = null
     ): Result<BankWithdrawalResponse> = withContext(Dispatchers.IO) {
         val cleanBankCode = bankCode.trim()
         val cleanBankName = bankName.trim()
         val cleanAccountNumber = accountNumber.trim()
         val cleanAccountName = accountName.trim()
+        val cleanNarration = narration?.trim()?.takeIf { it.isNotBlank() }
 
         if (amountNgn.isNaN() || amountNgn.isInfinite() || amountNgn < 100.0) {
             return@withContext Result.failure(
@@ -707,6 +1086,7 @@ class SupabaseLedgerRepository(
             put("bank_name", cleanBankName)
             put("account_number", cleanAccountNumber)
             put("account_name", cleanAccountName)
+            if (cleanNarration != null) put("narration", cleanNarration)
         }.toString()
 
         val request = Request.Builder()
@@ -766,6 +1146,219 @@ class SupabaseLedgerRepository(
                 newSettledBalance = (obj["new_settled_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
             )
         }
+    }
+
+    suspend fun fetchNigerianBanks(): Result<List<NigerianBankOption>> = withContext(Dispatchers.IO) {
+        val accessToken = resolveSessionAccessToken()
+            ?: return@withContext Result.failure(
+                IllegalStateException("Missing authenticated session token. Please sign in again.")
+            )
+
+        val supabaseUrl = RimontSupabaseClient.getSupabaseUrl().trimEnd('/')
+        if (supabaseUrl.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("Supabase project configuration is incomplete.")
+            )
+        }
+
+        val candidateEndpoints = listOf(
+            "$supabaseUrl/functions/v1/get-banks?country=NG",
+            "$supabaseUrl/functions/v1/get-nigerian-banks?country=NG",
+            "$supabaseUrl/functions/v1/banks?country=NG"
+        )
+
+        var lastError: Throwable? = null
+        for (endpoint in candidateEndpoints) {
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("Authorization", "Bearer $accessToken")
+                .addHeader("Accept", "application/json")
+                .get()
+                .build()
+
+            try {
+                edgeFunctionClient.newCall(request).execute().use { response ->
+                    val rawBody = response.body?.string().orEmpty().trim()
+                    if (response.code == 404) {
+                        lastError = IllegalStateException("HTTP 404: $endpoint not found")
+                        return@use
+                    }
+                    if (!response.isSuccessful) {
+                        val detail = extractEdgeFunctionError(rawBody).ifBlank { response.message }
+                        return@withContext Result.failure(IllegalStateException("HTTP ${response.code}: $detail"))
+                    }
+                    if (rawBody.isBlank()) {
+                        return@withContext Result.failure(
+                            IllegalStateException("Empty response from Nigerian banks endpoint.")
+                        )
+                    }
+
+                    val parsedBanks = parseNigerianBanksResponse(rawBody)
+                    if (parsedBanks.isNotEmpty()) {
+                        return@withContext Result.success(parsedBanks)
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("SupabaseLedgerRepo", "fetchNigerianBanks failed at $endpoint: ${e.message}")
+                lastError = e
+            }
+        }
+
+        Result.failure(
+            lastError ?: IllegalStateException("Unable to fetch Nigerian banks directory.")
+        )
+    }
+
+    private fun parseNigerianBanksResponse(rawBody: String): List<NigerianBankOption> {
+        val element = ledgerJson.parseToJsonElement(rawBody)
+        val arrayElement: JsonArray? = when (element) {
+            is JsonArray -> element
+            is JsonObject -> {
+                (element["banks"] as? JsonArray)
+                    ?: (element["data"] as? JsonArray)
+            }
+            else -> null
+        }
+        if (arrayElement == null) return emptyList()
+
+        return arrayElement.mapNotNull { item ->
+            val obj = item as? JsonObject ?: return@mapNotNull null
+            val code = (obj["code"] as? JsonPrimitive)?.content?.trim().orEmpty()
+            val name = (obj["name"] as? JsonPrimitive)?.content?.trim().orEmpty()
+            val id = (obj["id"] as? JsonPrimitive)?.content?.toLongOrNull()
+            if (code.isNotBlank() && name.isNotBlank()) {
+                NigerianBankOption(code = code, name = name, id = id)
+            } else {
+                null
+            }
+        }
+            .distinctBy { it.code.trim() }
+            .sortedBy { it.name.lowercase() }
+    }
+
+    suspend fun resolveBankAccount(
+        bankCode: String,
+        accountNumber: String
+    ): Result<BankAccountResolveResponse> = withContext(Dispatchers.IO) {
+        val cleanBankCode = bankCode.trim()
+        val cleanAccountNumber = accountNumber.trim()
+
+        if (cleanBankCode.isBlank()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Please select a destination bank.")
+            )
+        }
+        if (cleanAccountNumber.length != 10 || !cleanAccountNumber.all { it.isDigit() }) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Account number must be a valid 10-digit NUBAN.")
+            )
+        }
+
+        val accessToken = resolveSessionAccessToken()
+            ?: return@withContext Result.failure(
+                IllegalStateException("Missing authenticated session token. Please sign in again.")
+            )
+
+        val supabaseUrl = RimontSupabaseClient.getSupabaseUrl().trimEnd('/')
+        if (supabaseUrl.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("Supabase project configuration is incomplete.")
+            )
+        }
+
+        val payload = buildJsonObject {
+            put("bank_code", cleanBankCode)
+            put("account_bank", cleanBankCode)
+            put("account_number", cleanAccountNumber)
+        }.toString()
+
+        val candidateEndpoints = listOf(
+            "$supabaseUrl/functions/v1/resolve-bank-account",
+            "$supabaseUrl/functions/v1/bank-account-resolve",
+            "$supabaseUrl/functions/v1/account-resolve"
+        )
+
+        var lastError: Throwable? = null
+        for (endpoint in candidateEndpoints) {
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("Authorization", "Bearer $accessToken")
+                .addHeader("Content-Type", "application/json")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            try {
+                edgeFunctionClient.newCall(request).execute().use { response ->
+                    val rawBody = response.body?.string().orEmpty().trim()
+                    if (response.code == 404) {
+                        lastError = IllegalStateException("HTTP 404: $endpoint not found")
+                        return@use
+                    }
+                    if (!response.isSuccessful) {
+                        val detail = extractEdgeFunctionError(rawBody).ifBlank { response.message }
+                        return@withContext Result.failure(IllegalStateException(detail))
+                    }
+                    if (rawBody.isBlank()) {
+                        return@withContext Result.failure(
+                            IllegalStateException("Empty response from account lookup service.")
+                        )
+                    }
+
+                    val resolved = parseBankResolveResponse(rawBody, cleanBankCode, cleanAccountNumber)
+                    if (resolved.status.equals("error", ignoreCase = true) ||
+                        resolved.status.equals("failed", ignoreCase = true) ||
+                        resolved.accountName.isBlank()
+                    ) {
+                        val detail = extractEdgeFunctionError(rawBody).ifBlank {
+                            "Could not verify account name. Please check the account number and bank."
+                        }
+                        return@withContext Result.failure(IllegalStateException(detail))
+                    }
+
+                    return@withContext Result.success(resolved)
+                }
+            } catch (e: Exception) {
+                Log.w("SupabaseLedgerRepo", "resolveBankAccount failed at $endpoint: ${e.message}")
+                lastError = e
+            }
+        }
+
+        Result.failure(
+            lastError ?: IllegalStateException("Unable to verify account name right now.")
+        )
+    }
+
+    private fun parseBankResolveResponse(
+        rawBody: String,
+        fallbackBankCode: String,
+        fallbackAccountNumber: String
+    ): BankAccountResolveResponse {
+        val root = ledgerJson.parseToJsonElement(rawBody).jsonObject
+        val dataObj = root["data"] as? JsonObject
+
+        fun pickString(vararg keys: String): String {
+            for (obj in listOfNotNull(dataObj, root)) {
+                for (key in keys) {
+                    val value = (obj[key] as? JsonPrimitive)?.content?.trim()
+                    if (!value.isNullOrBlank() && !value.equals("null", ignoreCase = true)) {
+                        return value
+                    }
+                }
+            }
+            return ""
+        }
+
+        val status = (root["status"] as? JsonPrimitive)?.content?.trim().orEmpty()
+        val accountName = pickString("account_name", "accountName", "account_holder_name", "name")
+        val accountNumber = pickString("account_number", "accountNumber").ifBlank { fallbackAccountNumber }
+        val bankCode = pickString("bank_code", "bankCode", "account_bank").ifBlank { fallbackBankCode }
+
+        return BankAccountResolveResponse(
+            status = status,
+            accountNumber = accountNumber,
+            accountName = accountName,
+            bankCode = bankCode
+        )
     }
 
     suspend fun purchaseAirtime(
@@ -1127,6 +1720,309 @@ class SupabaseLedgerRepository(
             Result.failure(
                 IllegalStateException(e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName, e)
             )
+        }
+    }
+
+    suspend fun fetchHasTransactionPin(userId: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        val cleanId = userId.trim()
+        if (cleanId.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Missing user ID."))
+        }
+        return@withContext try {
+            val row = supabaseClient.postgrest["profiles"]
+                .select(columns = Columns.list("user_id", "has_transaction_pin")) {
+                    filter {
+                        eq("user_id", cleanId)
+                    }
+                }
+                .decodeList<SupabaseProfileDto>()
+                .firstOrNull()
+            Result.success(row?.hasTransactionPin == true)
+        } catch (e: Exception) {
+            Log.w("SupabaseLedgerRepo", "fetchHasTransactionPin warning: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setTransactionPin(pin: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanPin = pin.trim()
+        when (val validation = TransactionPinValidator.validateNewPin(cleanPin)) {
+            is TransactionPinValidator.ValidationResult.Invalid -> {
+                return@withContext Result.failure(IllegalArgumentException(validation.message))
+            }
+            is TransactionPinValidator.ValidationResult.Valid -> Unit
+        }
+
+        val accessToken = resolveSessionAccessToken()
+            ?: return@withContext Result.failure(
+                IllegalStateException("Missing authenticated session token. Please sign in again.")
+            )
+        val supabaseUrl = RimontSupabaseClient.getSupabaseUrl().trimEnd('/')
+        if (supabaseUrl.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("Supabase project configuration is incomplete.")
+            )
+        }
+
+        val payload = buildJsonObject {
+            put("action", "set")
+            put("pin", cleanPin)
+        }.toString()
+
+        val edgeResult = callTransactionPinEdgeFunction(supabaseUrl, accessToken, payload)
+        if (edgeResult != null) {
+            return@withContext edgeResult.map { Unit }
+        }
+
+        return@withContext try {
+            val response = supabaseClient.postgrest.rpc(
+                function = "set_transaction_pin",
+                parameters = buildJsonObject {
+                    put("p_pin", cleanPin)
+                }
+            )
+            parsePinActionResponse(response.data).map { Unit }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(mapTransactionPinError(e), e))
+        }
+    }
+
+    suspend fun verifyTransactionPin(pin: String): Result<Boolean> = withContext(Dispatchers.IO) {
+        val cleanPin = pin.trim()
+        if (!TransactionPinValidator.isFourDigits(cleanPin)) {
+            return@withContext Result.failure(IllegalArgumentException("PIN must be exactly 4 digits."))
+        }
+
+        val accessToken = resolveSessionAccessToken()
+            ?: return@withContext Result.failure(
+                IllegalStateException("Missing authenticated session token. Please sign in again.")
+            )
+        val supabaseUrl = RimontSupabaseClient.getSupabaseUrl().trimEnd('/')
+        if (supabaseUrl.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("Supabase project configuration is incomplete.")
+            )
+        }
+
+        val payload = buildJsonObject {
+            put("action", "verify")
+            put("pin", cleanPin)
+        }.toString()
+
+        val edgeResult = callTransactionPinEdgeFunction(supabaseUrl, accessToken, payload, allowFalseValid = true)
+        if (edgeResult != null) {
+            return@withContext edgeResult.mapCatching { obj ->
+                val valid = (obj["valid"] as? JsonPrimitive)?.booleanOrNull
+                val status = (obj["status"] as? JsonPrimitive)?.content.orEmpty()
+                if (valid == true) {
+                    true
+                } else if (valid == false || status.equals("error", ignoreCase = true)) {
+                    false
+                } else {
+                    throw IllegalStateException("Unexpected PIN verification response.")
+                }
+            }
+        }
+
+        return@withContext try {
+            val response = supabaseClient.postgrest.rpc(
+                function = "verify_transaction_pin",
+                parameters = buildJsonObject {
+                    put("p_pin", cleanPin)
+                }
+            )
+            val element = ledgerJson.parseToJsonElement(response.data.trim())
+            val obj = when (element) {
+                is JsonObject -> element
+                is JsonArray -> element.firstOrNull() as? JsonObject
+                else -> null
+            } ?: return@withContext Result.failure(IllegalStateException("Unexpected PIN verification response."))
+
+            val valid = (obj["valid"] as? JsonPrimitive)?.booleanOrNull
+            if (valid == true) {
+                Result.success(true)
+            } else {
+                Result.success(false)
+            }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(mapTransactionPinError(e), e))
+        }
+    }
+
+    suspend fun updateTransactionPin(currentPin: String, newPin: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanCurrent = currentPin.trim()
+        val cleanNew = newPin.trim()
+        if (!TransactionPinValidator.isFourDigits(cleanCurrent)) {
+            return@withContext Result.failure(IllegalArgumentException("Current PIN must be exactly 4 digits."))
+        }
+        when (val validation = TransactionPinValidator.validateNewPin(cleanNew)) {
+            is TransactionPinValidator.ValidationResult.Invalid -> {
+                return@withContext Result.failure(IllegalArgumentException(validation.message))
+            }
+            is TransactionPinValidator.ValidationResult.Valid -> Unit
+        }
+        if (cleanCurrent == cleanNew) {
+            return@withContext Result.failure(
+                IllegalArgumentException("New PIN must be different from your current PIN.")
+            )
+        }
+
+        val accessToken = resolveSessionAccessToken()
+            ?: return@withContext Result.failure(
+                IllegalStateException("Missing authenticated session token. Please sign in again.")
+            )
+        val supabaseUrl = RimontSupabaseClient.getSupabaseUrl().trimEnd('/')
+        if (supabaseUrl.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("Supabase project configuration is incomplete.")
+            )
+        }
+
+        val payload = buildJsonObject {
+            put("action", "update")
+            put("current_pin", cleanCurrent)
+            put("new_pin", cleanNew)
+        }.toString()
+
+        val edgeResult = callTransactionPinEdgeFunction(supabaseUrl, accessToken, payload)
+        if (edgeResult != null) {
+            return@withContext edgeResult.map { Unit }
+        }
+
+        return@withContext try {
+            val response = supabaseClient.postgrest.rpc(
+                function = "update_transaction_pin",
+                parameters = buildJsonObject {
+                    put("p_current_pin", cleanCurrent)
+                    put("p_new_pin", cleanNew)
+                }
+            )
+            parsePinActionResponse(response.data).map { Unit }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(mapTransactionPinError(e), e))
+        }
+    }
+
+    private fun callTransactionPinEdgeFunction(
+        supabaseUrl: String,
+        accessToken: String,
+        payloadJson: String,
+        allowFalseValid: Boolean = false
+    ): Result<JsonObject>? {
+        val endpoints = listOf(
+            "$supabaseUrl/functions/v1/transaction-pin",
+            "$supabaseUrl/functions/v1/manage-transaction-pin"
+        )
+        for (endpoint in endpoints) {
+            val request = Request.Builder()
+                .url(endpoint)
+                .addHeader("Authorization", "Bearer $accessToken")
+                .addHeader("Content-Type", "application/json")
+                .post(payloadJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            try {
+                edgeFunctionClient.newCall(request).execute().use { response ->
+                    if (response.code == 404) {
+                        return@use
+                    }
+                    val rawBody = response.body?.string().orEmpty().trim()
+                    if (rawBody.isBlank()) {
+                        return if (response.isSuccessful) {
+                            Result.success(buildJsonObject { put("status", "success") })
+                        } else {
+                            Result.failure(IllegalStateException("HTTP ${response.code}: ${response.message}"))
+                        }
+                    }
+
+                    val parsedObj = try {
+                        ledgerJson.parseToJsonElement(rawBody).jsonObject
+                    } catch (_: Exception) {
+                        null
+                    }
+                    if (allowFalseValid && parsedObj != null && (parsedObj["valid"] as? JsonPrimitive)?.booleanOrNull == false) {
+                        val msg = extractEdgeFunctionError(rawBody)
+                        if (msg.contains("PIN_LOCKED", ignoreCase = true) ||
+                            msg.contains("PIN_NOT_SET", ignoreCase = true)
+                        ) {
+                            return Result.failure(IllegalStateException(mapTransactionPinRawError(msg)))
+                        }
+                        return Result.success(parsedObj)
+                    }
+                    if (!response.isSuccessful) {
+                        val detail = extractEdgeFunctionError(rawBody).ifBlank { response.message }
+                        return Result.failure(IllegalStateException(mapTransactionPinRawError(detail)))
+                    }
+                    return parsePinActionResponse(rawBody)
+                }
+            } catch (e: Exception) {
+                Log.w("SupabaseLedgerRepo", "Transaction PIN edge call warning at $endpoint: ${e.message}")
+                return Result.failure(
+                    IllegalStateException(e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName, e)
+                )
+            }
+        }
+        return null
+    }
+
+    private fun parsePinActionResponse(rawBody: String): Result<JsonObject> {
+        val trimmed = rawBody.trim()
+        if (trimmed.isBlank()) {
+            return Result.success(buildJsonObject { put("status", "success") })
+        }
+        return try {
+            val element = ledgerJson.parseToJsonElement(trimmed)
+            val obj = when (element) {
+                is JsonObject -> element
+                is JsonArray -> element.firstOrNull() as? JsonObject
+                else -> null
+            } ?: return Result.failure(IllegalStateException("Unexpected response from transaction PIN service."))
+            val status = (obj["status"] as? JsonPrimitive)?.content.orEmpty()
+            val errorMsg = extractEdgeFunctionError(trimmed)
+            if (status.equals("error", ignoreCase = true) || status.equals("failed", ignoreCase = true)) {
+                Result.failure(
+                    IllegalStateException(
+                        mapTransactionPinRawError(errorMsg.ifBlank { "Transaction PIN request failed." })
+                    )
+                )
+            } else {
+                Result.success(obj)
+            }
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("Invalid response from transaction PIN service.", e))
+        }
+    }
+
+    private fun mapTransactionPinError(error: Throwable): String {
+        val restException = error as? RestException
+        val pgException = error as? PostgrestRestException
+        val raw = listOfNotNull(
+            pgException?.error,
+            error.message,
+            pgException?.details,
+            restException?.description
+        ).joinToString(" | ")
+        return mapTransactionPinRawError(raw.ifBlank { error::class.java.simpleName })
+    }
+
+    private fun mapTransactionPinRawError(raw: String): String {
+        return when {
+            raw.contains("PIN_ALREADY_EXISTS", ignoreCase = true) ->
+                "A transaction PIN already exists. Use Change Transaction PIN in Settings."
+            raw.contains("INCORRECT_CURRENT_PIN", ignoreCase = true) ->
+                "Current 4-digit PIN is incorrect."
+            raw.contains("PIN_LOCKED", ignoreCase = true) ->
+                "Too many failed PIN attempts. Please wait 15 minutes before trying again."
+            raw.contains("PIN_NOT_SET", ignoreCase = true) ->
+                "No transaction PIN is set yet. Please create your 4-digit PIN first."
+            raw.contains("WEAK_PIN", ignoreCase = true) ->
+                "Avoid simple or repeated digits like 0000 or 1234."
+            raw.contains("SAME_PIN", ignoreCase = true) ->
+                "New PIN must be different from your current PIN."
+            raw.contains("INVALID_PIN_FORMAT", ignoreCase = true) ->
+                "Transaction PIN must be exactly 4 digits."
+            raw.contains("AUTHENTICATION_REQUIRED", ignoreCase = true) ->
+                "Your session expired. Please sign in again."
+            else -> raw
         }
     }
 

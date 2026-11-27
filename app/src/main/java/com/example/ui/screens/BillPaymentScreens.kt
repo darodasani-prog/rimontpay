@@ -1227,6 +1227,8 @@ fun SuccessReceiptState(
         Spacer(modifier = Modifier.height(32.dp))
 
         // Receipt Card layout
+        val isTransferReceipt = receipt.type.equals("TRANSFER", ignoreCase = true) ||
+            receipt.type.equals("P2P_TRANSFER", ignoreCase = true)
         Card(
             shape = RoundedCornerShape(20.dp),
             colors = CardDefaults.cardColors(containerColor = GlassySlate),
@@ -1235,12 +1237,23 @@ fun SuccessReceiptState(
                 .border(1.dp, Color(0xFF232D4B), RoundedCornerShape(20.dp))
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
-                ReceiptLineItem("Biller Reference", receipt.reference)
-                ReceiptLineItem("Biller Type", receipt.type)
-                ReceiptLineItem("Total Paid", "₦${String.format("%,.2f", receipt.amount)}")
-                ReceiptLineItem("Cashback Status", "Awarded (2% credited)")
-                ReceiptLineItem("Gateway", "Flutterwave VTU")
-                
+                if (isTransferReceipt) {
+                    ReceiptLineItem("Reference", receipt.reference.ifBlank { receipt.id })
+                    ReceiptLineItem(
+                        "Transfer Type",
+                        if (receipt.type.equals("P2P_TRANSFER", ignoreCase = true)) "RimontPay Instant" else "Bank Transfer"
+                    )
+                    ReceiptLineItem("Amount Sent", "₦${String.format("%,.2f", receipt.amount)}")
+                    ReceiptLineItem("Fee", "₦0.00")
+                    ReceiptLineItem("Status", "SUCCESSFUL")
+                } else {
+                    ReceiptLineItem("Biller Reference", receipt.reference)
+                    ReceiptLineItem("Biller Type", receipt.type)
+                    ReceiptLineItem("Total Paid", "₦${String.format("%,.2f", receipt.amount)}")
+                    ReceiptLineItem("Cashback Status", "Awarded (2% credited)")
+                    ReceiptLineItem("Gateway", "Flutterwave VTU")
+                }
+
                 if (!receipt.token.isNullOrEmpty()) {
                     HorizontalDivider(color = Color(0xFF232D4B), modifier = Modifier.padding(vertical = 12.dp))
                     Text(
@@ -1293,49 +1306,49 @@ fun SuccessReceiptState(
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedButton(
                 onClick = {
+                    val shareBody = com.example.util.P2pIdentifierUtils.formatReceiptShareText(
+                        title = receipt.title,
+                        description = receipt.description,
+                        amount = receipt.amount,
+                        reference = receipt.reference.ifBlank { receipt.id },
+                        type = receipt.type
+                    )
                     try {
                         val sendIntent = Intent().apply {
                             action = Intent.ACTION_SEND
-                            putExtra(
-                                Intent.EXTRA_TEXT,
-                                """
-                                🧾 RimontPay Digital Receipt
-                                --------------------------------
-                                Transaction: ${receipt.title}
-                                Description: ${receipt.description}
-                                Amount Paid: ₦${String.format("%,.2f", receipt.amount)}
-                                Reference: ${receipt.reference}
-                                Cashback: 2% Instant Credited
-                                Gateway: Flutterwave VTU
-                                Status: SUCCESSFUL
-                                --------------------------------
-                                Thank you for using RimontPay!
-                                """.trimIndent()
-                            )
+                            putExtra(Intent.EXTRA_TEXT, shareBody)
                             type = "text/plain"
                         }
                         val shareIntent = Intent.createChooser(sendIntent, "Share RimontPay Receipt")
                         context.startActivity(shareIntent)
                     } catch (e: Exception) {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        clipboard.setPrimaryClip(ClipData.newPlainText("RimontPay Receipt", shareBody))
                         Toast.makeText(context, "Receipt copied to clipboard", Toast.LENGTH_SHORT).show()
                     }
                 },
                 border = BorderStroke(1.dp, NeonEmerald),
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1f).height(50.dp)
+                modifier = Modifier
+                    .weight(1f)
+                    .height(50.dp)
+                    .testTag("receipt_share_button")
             ) {
-                Icon(Icons.Default.Share, null, tint = NeonEmerald)
+                Icon(Icons.Default.Share, contentDescription = "Share Receipt", tint = NeonEmerald)
                 Spacer(modifier = Modifier.width(6.dp))
-                Text("Share", color = NeonEmerald)
+                Text("Share Receipt", color = NeonEmerald, fontWeight = FontWeight.SemiBold)
             }
 
             Button(
                 onClick = onClose,
                 colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald),
                 shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.weight(1f).height(50.dp)
+                modifier = Modifier
+                    .weight(1f)
+                    .height(50.dp)
+                    .testTag("receipt_done_button")
             ) {
-                Text("Finish", color = Color.Black, fontWeight = FontWeight.Bold)
+                Text("Done", color = Color.Black, fontWeight = FontWeight.Bold)
             }
         }
     }

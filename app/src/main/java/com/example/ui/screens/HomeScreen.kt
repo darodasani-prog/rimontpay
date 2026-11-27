@@ -84,11 +84,20 @@ fun HomeScreen(
     val unreadCount by viewModel.unreadNotificationCount.collectAsState()
     val isRefreshingBalance by viewModel.isRefreshingBalance.collectAsState()
     val virtualAccountState by viewModel.virtualAccountState.collectAsState()
+    val rimontAccountNumberState by viewModel.rimontAccountNumber.collectAsState()
+    val usernameTagState by viewModel.usernameTag.collectAsState()
+
+    val effectiveAccountNumber = remember(rimontAccountNumberState, wallet?.accountNumber) {
+        rimontAccountNumberState.takeIf { it.length == 10 }
+            ?: wallet?.accountNumber?.takeIf { it.length == 10 }
+            ?: ""
+    }
 
     var showFundWalletDialog by remember { mutableStateOf(false) }
     var showVtuDialog by remember { mutableStateOf(false) }
     var vtuDialogInitialType by remember { mutableStateOf("AIRTIME") }
     var showReferralDialog by remember { mutableStateOf(false) }
+    var showClaimUsernameDialog by remember { mutableStateOf(false) }
     var selectedTransactionForDetails by remember { mutableStateOf<TransactionItem?>(null) }
     var selectedOrderForDetails by remember { mutableStateOf<VtuOrderRecord?>(null) }
     var selectedFeedTab by remember { mutableStateOf("LEDGER") } // "LEDGER" or "VTU"
@@ -194,16 +203,19 @@ fun HomeScreen(
                     .weight(1f),
                 contentPadding = PaddingValues(bottom = 24.dp)
             ) {
-                // 1. Live Cloud Wallet Balance Card (NGN + Add Money / Send Money)
+                // 1. Live Cloud Wallet Balance Card (NGN + RimontPay Account + Add Money / Send Money)
                 item {
                     BalanceCard(
                         balance = wallet?.balance ?: 0.0,
                         currency = wallet?.currency?.takeIf { it.isNotBlank() } ?: "₦",
                         ledgerStatus = wallet?.ledgerStatus ?: "ACTIVE",
+                        rimontAccountNumber = effectiveAccountNumber,
+                        usernameTag = usernameTagState,
                         showBalance = showBalance,
                         isRefreshing = isRefreshingBalance,
                         onToggleVisibility = { viewModel.toggleShowBalance() },
                         onRefreshBalance = { viewModel.refreshAuthoritativeWallet() },
+                        onClaimTagClick = { showClaimUsernameDialog = true },
                         onAddMoneyClick = { openFundWallet() },
                         onSendMoneyClick = onNavigateToTransfer
                     )
@@ -412,6 +424,16 @@ fun HomeScreen(
             onDismiss = { selectedOrderForDetails = null }
         )
     }
+
+    if (showClaimUsernameDialog) {
+        ClaimUsernameTagDialog(
+            currentTag = usernameTagState,
+            onSave = { tag, onResult ->
+                viewModel.claimUsernameTag(tag, onResult)
+            },
+            onDismiss = { showClaimUsernameDialog = false }
+        )
+    }
 }
 
 @Composable
@@ -533,13 +555,27 @@ fun BalanceCard(
     balance: Double,
     currency: String,
     ledgerStatus: String,
+    rimontAccountNumber: String = "",
+    usernameTag: String? = null,
     showBalance: Boolean,
     isRefreshing: Boolean,
     onToggleVisibility: () -> Unit,
     onRefreshBalance: () -> Unit,
+    onClaimTagClick: () -> Unit = {},
     onAddMoneyClick: () -> Unit,
     onSendMoneyClick: () -> Unit
 ) {
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+    var accountCopied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(accountCopied) {
+        if (accountCopied) {
+            delay(2000)
+            accountCopied = false
+        }
+    }
+
     Card(
         shape = RoundedCornerShape(24.dp),
         colors = CardDefaults.cardColors(containerColor = GlassySlate),
@@ -650,7 +686,97 @@ fun BalanceCard(
                 modifier = Modifier.testTag("wallet_balance_amount_text")
             )
 
-            Spacer(modifier = Modifier.height(18.dp))
+            if (rimontAccountNumber.isNotBlank()) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF10182C),
+                    border = BorderStroke(1.dp, Color(0xFF263354)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "RimontPay Account Number",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.58f)
+                            )
+                            Spacer(modifier = Modifier.height(2.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = rimontAccountNumber,
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        letterSpacing = 0.8.sp
+                                    ),
+                                    color = NeonEmerald,
+                                    modifier = Modifier.testTag("home_rimont_account_number")
+                                )
+                                val cleanTag = usernameTag?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
+                                Surface(
+                                    onClick = onClaimTagClick,
+                                    shape = RoundedCornerShape(50),
+                                    color = if (cleanTag != null) {
+                                        NeonCyan.copy(alpha = 0.14f)
+                                    } else {
+                                        Color.White.copy(alpha = 0.08f)
+                                    },
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (cleanTag != null) NeonCyan.copy(alpha = 0.4f) else Color.White.copy(alpha = 0.15f)
+                                    )
+                                ) {
+                                    Text(
+                                        text = if (cleanTag != null) "@$cleanTag" else "+ Set @tag",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = if (cleanTag != null) NeonCyan else Color.White.copy(alpha = 0.8f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier
+                                            .padding(horizontal = 8.dp, vertical = 3.dp)
+                                            .testTag("home_username_tag_badge")
+                                    )
+                                }
+                            }
+                        }
+
+                        IconButton(
+                            onClick = {
+                                clipboardManager.setText(AnnotatedString(rimontAccountNumber))
+                                accountCopied = true
+                                Toast.makeText(
+                                    context,
+                                    "RimontPay account $rimontAccountNumber copied",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            },
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("copy_rimont_account_button")
+                        ) {
+                            Icon(
+                                imageVector = if (accountCopied) Icons.Default.Check else Icons.Default.ContentCopy,
+                                contentDescription = "Copy RimontPay Account Number",
+                                tint = if (accountCopied) NeonEmerald else NeonCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -705,6 +831,92 @@ fun BalanceCard(
             }
         }
     }
+}
+
+@Composable
+private fun ClaimUsernameTagDialog(
+    currentTag: String?,
+    onSave: (String, (Boolean, String) -> Unit) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    var input by remember { mutableStateOf(currentTag.orEmpty()) }
+    var isSaving by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    AlertDialog(
+        onDismissRequest = { if (!isSaving) onDismiss() },
+        containerColor = DarkSurface,
+        title = {
+            Text(
+                text = if (currentTag.isNullOrBlank()) "Create Your @username" else "Update @username",
+                fontWeight = FontWeight.Bold,
+                color = Color.White
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Receive instant zero-fee transfers using your @username tag.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.7f)
+                )
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { raw ->
+                        input = raw.filter { it.isLetterOrDigit() || it == '_' || it == '@' }.take(25)
+                        errorMsg = null
+                    },
+                    prefix = { Text("@", color = NeonCyan, fontWeight = FontWeight.Bold) },
+                    label = { Text("Username Tag") },
+                    placeholder = { Text("e.g. adekunle_pay") },
+                    singleLine = true,
+                    enabled = !isSaving,
+                    isError = errorMsg != null,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonCyan,
+                        focusedLabelColor = NeonCyan
+                    ),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (!errorMsg.isNullOrBlank()) {
+                    Text(
+                        text = errorMsg.orEmpty(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = VividCrimson
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    isSaving = true
+                    onSave(input) { ok, msg ->
+                        isSaving = false
+                        if (ok) {
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            onDismiss()
+                        } else {
+                            errorMsg = msg
+                        }
+                    }
+                },
+                enabled = !isSaving && input.removePrefix("@").trim().length >= 3,
+                colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+            ) {
+                Text(if (isSaving) "Saving..." else "Save Tag", color = Color.Black, fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isSaving) {
+                Text("Cancel", color = Color.White.copy(alpha = 0.7f))
+            }
+        }
+    )
 }
 
 @Composable

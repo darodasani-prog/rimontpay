@@ -9,11 +9,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.clickable
 import androidx.compose.material3.Scaffold
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -54,6 +57,13 @@ class MainActivity : FragmentActivity() {
             }
         }
     }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            viewModel.onAppBackgrounded()
+        }
+    }
 }
 
 /**
@@ -75,6 +85,11 @@ fun RimontPayApp(
     val authState by viewModel.authState.collectAsState()
     val userProfile by viewModel.userProfile.collectAsState()
     val wallet by viewModel.wallet.collectAsState()
+    val isSessionLocked by viewModel.isSessionLocked.collectAsState()
+    val savedAccount by viewModel.savedAccount.collectAsState()
+    val hasTransactionPin by viewModel.hasTransactionPin.collectAsState()
+    val hasCheckedCloudPinStatus by viewModel.hasCheckedCloudPinStatus.collectAsState()
+    val onboardingPinSetupDismissed by viewModel.onboardingPinSetupDismissed.collectAsState()
 
     val currentSession = (authState as? com.example.ui.AuthState.Authenticated)?.supabaseSession
     val isSupabaseAuthenticated = currentSession != null
@@ -87,11 +102,24 @@ fun RimontPayApp(
 
     // Authoritative start destination driven exclusively by Supabase session state
     val startDestination = if (isSupabaseAuthenticated) "home" else "onboarding"
+    val showQuickReLogin = isSessionLocked && (savedAccount != null || isSupabaseAuthenticated)
+    val showOnboardingPinSetup = isSupabaseAuthenticated &&
+        isOwnershipVerified &&
+        !showQuickReLogin &&
+        hasCheckedCloudPinStatus &&
+        hasTransactionPin == false &&
+        !onboardingPinSetupDismissed
 
-    // Session revocation & expiration listener: Return user to auth if session is lost
-    LaunchedEffect(isSupabaseAuthenticated) {
-        if (!isSupabaseAuthenticated) {
-            val currentRoute = navController.currentBackStackEntry?.destination?.route
+    // Navigate to home once unlocked if the underlying start destination was onboarding/auth
+    LaunchedEffect(isSupabaseAuthenticated, showQuickReLogin) {
+        val currentRoute = navController.currentBackStackEntry?.destination?.route
+        if (isSupabaseAuthenticated && !showQuickReLogin) {
+            if (currentRoute == "onboarding" || currentRoute == "auth") {
+                navController.navigate("home") {
+                    popUpTo(0) { inclusive = true }
+                }
+            }
+        } else if (!isSupabaseAuthenticated && !showQuickReLogin) {
             if (currentRoute != null && currentRoute != "onboarding" && currentRoute != "auth") {
                 navController.navigate("auth") {
                     popUpTo(0) { inclusive = true }
@@ -100,11 +128,12 @@ fun RimontPayApp(
         }
     }
 
-    NavHost(
-        navController = navController,
-        startDestination = startDestination,
-        modifier = modifier
-    ) {
+    Box(modifier = modifier.fillMaxSize()) {
+        NavHost(
+            navController = navController,
+            startDestination = startDestination,
+            modifier = Modifier.fillMaxSize()
+        ) {
         // 1. Onboarding Flow (Public)
         composable("onboarding") {
             OnboardingScreen(
@@ -253,6 +282,43 @@ fun RimontPayApp(
                     }
                 )
             }
+        }
+    }
+
+        if (showOnboardingPinSetup) {
+            CreateTransactionPinScreen(
+                viewModel = viewModel,
+                allowSkip = true,
+                onSkip = { viewModel.dismissOnboardingPinSetup() },
+                onPinCreated = { viewModel.dismissOnboardingPinSetup() },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+            )
+        }
+
+        if (showQuickReLogin) {
+            QuickReLoginScreen(
+                viewModel = viewModel,
+                savedAccount = savedAccount,
+                onSwitchAccountOrSignOut = {
+                    viewModel.logout()
+                    navController.navigate("auth") {
+                        popUpTo(0) { inclusive = true }
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {}
+                    )
+            )
         }
     }
 }
