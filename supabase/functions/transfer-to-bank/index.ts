@@ -105,9 +105,29 @@ function extractFlutterwaveError(flwData: Record<string, unknown> | null, rawTex
   return `Flutterwave transfer gateway rejected transaction (HTTP ${httpStatus}).`;
 }
 
+type FlwProxyClient = Deno.HttpClient;
+
+function createFlwProxyClient(): FlwProxyClient | undefined {
+  const proxyUrl = (Deno.env.get("FLW_PROXY_URL") ?? Deno.env.get("FIXIE_URL") ?? "").trim();
+  if (!proxyUrl) return undefined;
+  return Deno.createHttpClient({ proxy: { url: proxyUrl } });
+}
+
+function flwFetch(
+  url: string,
+  init: RequestInit,
+  proxyClient?: FlwProxyClient,
+): Promise<Response> {
+  const requestInit = proxyClient
+    ? ({ ...init, client: proxyClient } as RequestInit)
+    : init;
+  return fetch(url, requestInit);
+}
+
 async function fetchFlutterwaveV4Token(
   clientId: string,
   clientSecret: string,
+  proxyClient?: FlwProxyClient,
 ): Promise<string> {
   const formBody = new URLSearchParams({
     client_id: clientId,
@@ -115,14 +135,18 @@ async function fetchFlutterwaveV4Token(
     grant_type: "client_credentials",
   });
 
-  const tokenRes = await fetch(FLW_TOKEN_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "Accept": "application/json",
+  const tokenRes = await flwFetch(
+    FLW_TOKEN_URL,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+      },
+      body: formBody.toString(),
     },
-    body: formBody.toString(),
-  });
+    proxyClient,
+  );
 
   const rawTokenText = await tokenRes.text();
   let tokenJson: Record<string, unknown> | null = null;
@@ -469,10 +493,15 @@ Deno.serve(async (req: Request) => {
     let flwStatus = "PENDING";
     let flwErrorMessage = "";
 
+    const proxyClient = createFlwProxyClient();
     try {
       let flwRes: Response;
       if (useV4) {
-        const flwAccessToken = await fetchFlutterwaveV4Token(flwClientId, flwClientSecret);
+        const flwAccessToken = await fetchFlutterwaveV4Token(
+          flwClientId,
+          flwClientSecret,
+          proxyClient,
+        );
         const traceId = crypto.randomUUID();
         const safeNarration = (narration || `RimontPay Transfer to ${accountName}`)
           .trim()
@@ -504,17 +533,21 @@ Deno.serve(async (req: Request) => {
           v4Payload.callback_url = flwCallbackUrl;
         }
 
-        flwRes = await fetch(`${flwV4BaseUrl}/direct-transfers`, {
-          method: "POST",
-          headers: {
-            "Authorization": `Bearer ${flwAccessToken}`,
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "X-Trace-Id": traceId,
-            "X-Idempotency-Key": idempotencyKey,
+        flwRes = await flwFetch(
+          `${flwV4BaseUrl}/direct-transfers`,
+          {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${flwAccessToken}`,
+              "Content-Type": "application/json",
+              "Accept": "application/json",
+              "X-Trace-Id": traceId,
+              "X-Idempotency-Key": idempotencyKey,
+            },
+            body: JSON.stringify(v4Payload),
           },
-          body: JSON.stringify(v4Payload),
-        });
+          proxyClient,
+        );
       } else {
         const flwPayload: Record<string, unknown> = {
           account_bank: bankCode,
@@ -528,14 +561,18 @@ Deno.serve(async (req: Request) => {
           flwPayload.callback_url = flwCallbackUrl;
         }
 
-        flwRes = await fetch(`${flwV3BaseUrl}/transfers`, {
-          method: "POST",
-          headers: {
-            "Authorization": `Bearer ${flwSecretKey}`,
-            "Content-Type": "application/json",
+        flwRes = await flwFetch(
+          `${flwV3BaseUrl}/transfers`,
+          {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${flwSecretKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify(flwPayload),
           },
-          body: JSON.stringify(flwPayload),
-        });
+          proxyClient,
+        );
       }
 
       const rawFlwText = await flwRes.text();
@@ -569,6 +606,8 @@ Deno.serve(async (req: Request) => {
       }
     } catch (netErr) {
       flwErrorMessage = `Flutterwave gateway error: ${netErr instanceof Error ? netErr.message : String(netErr)}`;
+    } finally {
+      proxyClient?.close();
     }
 
     // 4. On Flutterwave failure -> immediately reverse/refund (amount + transfer_fee) and return exact error

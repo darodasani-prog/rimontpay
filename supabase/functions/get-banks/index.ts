@@ -79,9 +79,29 @@ function extractFlutterwaveError(
   return `Flutterwave bank directory request failed (HTTP ${httpStatus}).`;
 }
 
+type FlwProxyClient = Deno.HttpClient;
+
+function createFlwProxyClient(): FlwProxyClient | undefined {
+  const proxyUrl = (Deno.env.get("FLW_PROXY_URL") ?? Deno.env.get("FIXIE_URL") ?? "").trim();
+  if (!proxyUrl) return undefined;
+  return Deno.createHttpClient({ proxy: { url: proxyUrl } });
+}
+
+function flwFetch(
+  url: string,
+  init: RequestInit,
+  proxyClient?: FlwProxyClient,
+): Promise<Response> {
+  const requestInit = proxyClient
+    ? ({ ...init, client: proxyClient } as RequestInit)
+    : init;
+  return fetch(url, requestInit);
+}
+
 async function fetchFlutterwaveAccessToken(
   clientId: string,
   clientSecret: string,
+  proxyClient?: FlwProxyClient,
 ): Promise<string> {
   const formBody = new URLSearchParams({
     client_id: clientId,
@@ -89,14 +109,18 @@ async function fetchFlutterwaveAccessToken(
     grant_type: "client_credentials",
   });
 
-  const tokenRes = await fetch(FLW_TOKEN_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "Accept": "application/json",
+  const tokenRes = await flwFetch(
+    FLW_TOKEN_URL,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "Accept": "application/json",
+      },
+      body: formBody.toString(),
     },
-    body: formBody.toString(),
-  });
+    proxyClient,
+  );
 
   const rawTokenText = await tokenRes.text();
   let tokenJson: Record<string, unknown> | null = null;
@@ -194,34 +218,45 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // 4. Obtain Flutterwave v4 OAuth2 Bearer token
-    let flwAccessToken: string;
-    try {
-      flwAccessToken = await fetchFlutterwaveAccessToken(flwClientId, flwClientSecret);
-    } catch (authErr) {
-      return jsonResponse(502, {
-        status: "error",
-        error: authErr instanceof Error ? authErr.message : String(authErr),
-      });
-    }
-
-    // 5. Fetch Flutterwave v4 bank directory: GET ${FLW_BASE_URL}/banks?country=NG
+    // 4. Route Flutterwave OAuth2 + GET /banks?country=NG through FLW_PROXY_URL when configured
     const { baseUrl: flwBaseUrl } = resolveFlwConfig();
     const traceId = crypto.randomUUID();
+    const proxyClient = createFlwProxyClient();
 
-    const flwRes = await fetch(
-      `${flwBaseUrl}/banks?country=${encodeURIComponent(country)}`,
-      {
-        method: "GET",
-        headers: {
-          "Authorization": `Bearer ${flwAccessToken}`,
-          "Accept": "application/json",
-          "X-Trace-Id": traceId,
+    let flwRes: Response;
+    let rawFlwText = "";
+    try {
+      let flwAccessToken: string;
+      try {
+        flwAccessToken = await fetchFlutterwaveAccessToken(
+          flwClientId,
+          flwClientSecret,
+          proxyClient,
+        );
+      } catch (authErr) {
+        return jsonResponse(502, {
+          status: "error",
+          error: authErr instanceof Error ? authErr.message : String(authErr),
+        });
+      }
+
+      flwRes = await flwFetch(
+        `${flwBaseUrl}/banks?country=${encodeURIComponent(country)}`,
+        {
+          method: "GET",
+          headers: {
+            "Authorization": `Bearer ${flwAccessToken}`,
+            "Accept": "application/json",
+            "X-Trace-Id": traceId,
+          },
         },
-      },
-    );
+        proxyClient,
+      );
 
-    const rawFlwText = await flwRes.text();
+      rawFlwText = await flwRes.text();
+    } finally {
+      proxyClient?.close();
+    }
     let flwData: Record<string, unknown> | null = null;
     try {
       flwData = rawFlwText ? (JSON.parse(rawFlwText) as Record<string, unknown>) : null;
