@@ -230,7 +230,7 @@ fun HomeScreen(
                             when (banner.action) {
                                 PromoBannerAction.ADD_MONEY -> openFundWallet()
                                 PromoBannerAction.SEND_MONEY -> onNavigateToTransfer()
-                                PromoBannerAction.AIRTIME_DATA -> openVtuPurchase("AIRTIME")
+                                PromoBannerAction.AIRTIME_DATA -> onNavigateToBill("AIRTIME")
                                 PromoBannerAction.REFERRAL_REWARDS -> showReferralDialog = true
                             }
                         }
@@ -249,9 +249,7 @@ fun HomeScreen(
                     QuickActionsGrid(
                         onActionClick = { action ->
                             when (action) {
-                                "AIRTIME" -> openVtuPurchase("AIRTIME")
-                                "DATA" -> openVtuPurchase("DATA")
-                                "ELECTRICITY", "CABLE" -> onNavigateToBill(action)
+                                "AIRTIME", "DATA", "ELECTRICITY", "CABLE" -> onNavigateToBill(action)
                                 "TRANSFER" -> onNavigateToTransfer()
                             }
                         }

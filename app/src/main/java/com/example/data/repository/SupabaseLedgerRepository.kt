@@ -249,6 +249,73 @@ data class BankAccountResolveResponse(
     @SerialName("bank_code") val bankCode: String = ""
 )
 
+@Serializable
+data class VtpassVariationOption(
+    @SerialName("variation_code") val variationCode: String,
+    val name: String,
+    val amount: Double = 0.0,
+    @SerialName("variation_amount") val variationAmount: Double? = null,
+    @SerialName("fixedPrice") val fixedPrice: String = "Yes"
+) {
+    val effectiveAmount: Double
+        get() = if (amount > 0.0) amount else (variationAmount ?: 0.0)
+}
+
+@Serializable
+data class VtpassVariationsResponse(
+    val status: String = "",
+    @SerialName("serviceID") val serviceId: String = "",
+    @SerialName("service_name") val serviceName: String = "",
+    @SerialName("convenience_fee") val convenienceFee: Double = 0.0,
+    val variations: List<VtpassVariationOption> = emptyList()
+)
+
+@Serializable
+data class VtpassVerifyResult(
+    val status: String = "",
+    @SerialName("serviceID") val serviceId: String = "",
+    @SerialName("billersCode") val billersCode: String = "",
+    @SerialName("customer_name") val customerName: String = "",
+    val address: String? = null,
+    @SerialName("meter_number") val meterNumber: String? = null,
+    @SerialName("current_bouquet") val currentBouquet: String? = null,
+    @SerialName("due_date") val dueDate: String? = null,
+    @SerialName("customer_type") val customerType: String? = null,
+    @SerialName("renewal_amount") val renewalAmount: Double? = null
+)
+
+@Serializable
+data class VtpassPayResponse(
+    val status: String = "",
+    @SerialName("journal_id") val journalId: String? = null,
+    val reference: String = "",
+    @SerialName("request_id") val requestId: String = "",
+    @SerialName("vtpass_code") val vtpassCode: String = "",
+    @SerialName("vtpass_status") val vtpassStatus: String = "",
+    @SerialName("transaction_id") val transactionId: String? = null,
+    @SerialName("bill_type") val billType: String = "",
+    @SerialName("service_id") val serviceId: String = "",
+    @SerialName("billers_code") val billersCode: String = "",
+    @SerialName("customer_name") val customerName: String? = null,
+    val amount: Double = 0.0,
+    @SerialName("fee_charged") val feeCharged: Double = 0.0,
+    @SerialName("total_debited") val totalDebited: Double = 0.0,
+    @SerialName("purchased_code") val purchasedCode: String? = null,
+    val token: String? = null,
+    val units: String? = null,
+    @SerialName("new_settled_balance") val newSettledBalance: Double = 0.0,
+    @SerialName("new_available_balance") val newAvailableBalance: Double? = null
+) {
+    val resolvedBalance: Double
+        get() = newAvailableBalance ?: newSettledBalance
+
+    val effectiveToken: String?
+        get() = token?.takeIf { it.isNotBlank() }
+            ?: purchasedCode?.replace(Regex("^token\\s*:\\s*", RegexOption.IGNORE_CASE), "")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+}
+
 val NIGERIAN_CBN_BANKS = listOf(
     NigerianBankOption("100004", "OPay (Paycom)"),
     NigerianBankOption("100033", "PalmPay"),
@@ -576,6 +643,16 @@ class SupabaseLedgerRepository(
                     val mappedType = when (dto.operation) {
                         "EXTERNAL_SETTLEMENT_CREDIT" -> "FUND_WALLET"
                         "INTERNAL_TRANSFER" -> "TRANSFER"
+                        "BILL_PAYMENT" -> when {
+                            dto.narration.contains("electric", ignoreCase = true) -> "ELECTRICITY"
+                            dto.narration.contains("dstv", ignoreCase = true) ||
+                                dto.narration.contains("gotv", ignoreCase = true) ||
+                                dto.narration.contains("startimes", ignoreCase = true) ||
+                                dto.narration.contains("showmax", ignoreCase = true) -> "CABLE"
+                            dto.narration.contains("-data", ignoreCase = true) ||
+                                dto.narration.contains("data", ignoreCase = true) -> "DATA"
+                            else -> "AIRTIME"
+                        }
                         else -> if (dto.direction == "CREDIT") "FUND_WALLET" else "TRANSFER"
                     }
                     TransactionItem(
@@ -1820,6 +1897,243 @@ class SupabaseLedgerRepository(
             }
         } catch (e: Exception) {
             Log.e("SupabaseLedgerRepo", "simulateVtuWebhookPayment failed: ${e.message}", e)
+            Result.failure(
+                IllegalStateException(e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName, e)
+            )
+        }
+    }
+
+    suspend fun fetchVtpassVariations(
+        billType: String,
+        serviceId: String
+    ): Result<VtpassVariationsResponse> = withContext(Dispatchers.IO) {
+        val cleanService = serviceId.trim()
+        if (cleanService.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Service ID is required."))
+        }
+
+        val supabaseUrl = RimontSupabaseClient.getSupabaseUrl().trimEnd('/')
+        if (supabaseUrl.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("Supabase project configuration is incomplete.")
+            )
+        }
+
+        val accessToken = resolveSessionAccessToken()
+        val anonKey = RimontSupabaseClient.getSupabaseAnonKey()
+        val authBearer = accessToken ?: anonKey
+        if (authBearer.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("Missing authentication token. Please sign in again.")
+            )
+        }
+
+        val payload = buildJsonObject {
+            put("action", "variations")
+            put("bill_type", billType.trim().uppercase())
+            put("serviceID", cleanService)
+        }.toString()
+
+        val requestBuilder = Request.Builder()
+            .url("$supabaseUrl/functions/v1/vtpass-bills")
+            .addHeader("Authorization", "Bearer $authBearer")
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Accept", "application/json")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        if (anonKey.isNotBlank()) {
+            requestBuilder.addHeader("apikey", anonKey)
+        }
+
+        try {
+            edgeFunctionClient.newCall(requestBuilder.build()).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty().trim()
+                if (!response.isSuccessful) {
+                    val detail = extractEdgeFunctionError(rawBody).ifBlank { response.message }
+                    return@withContext Result.failure(IllegalStateException(detail))
+                }
+                if (rawBody.isBlank()) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Empty response from VTpass variations service.")
+                    )
+                }
+                val parsed = ledgerJson.decodeFromString<VtpassVariationsResponse>(rawBody)
+                if (parsed.status.equals("error", ignoreCase = true)) {
+                    return@withContext Result.failure(
+                        IllegalStateException(extractEdgeFunctionError(rawBody).ifBlank { "Unable to fetch plans." })
+                    )
+                }
+                Result.success(parsed)
+            }
+        } catch (e: Exception) {
+            Log.e("SupabaseLedgerRepo", "fetchVtpassVariations failed: ${e.message}", e)
+            Result.failure(
+                IllegalStateException(e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName, e)
+            )
+        }
+    }
+
+    suspend fun verifyVtpassBiller(
+        billType: String,
+        serviceId: String,
+        billersCode: String,
+        type: String? = null
+    ): Result<VtpassVerifyResult> = withContext(Dispatchers.IO) {
+        val cleanService = serviceId.trim()
+        val cleanCode = billersCode.trim()
+        if (cleanService.isBlank() || cleanCode.isBlank()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Provider and meter/smartcard number are required.")
+            )
+        }
+
+        val accessToken = resolveSessionAccessToken()
+            ?: return@withContext Result.failure(
+                IllegalStateException("Missing authenticated session token. Please sign in again.")
+            )
+
+        val supabaseUrl = RimontSupabaseClient.getSupabaseUrl().trimEnd('/')
+        if (supabaseUrl.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("Supabase project configuration is incomplete.")
+            )
+        }
+
+        val payload = buildJsonObject {
+            put("action", "verify")
+            put("bill_type", billType.trim().uppercase())
+            put("serviceID", cleanService)
+            put("billersCode", cleanCode)
+            if (!type.isNullOrBlank()) put("type", type.trim().lowercase())
+        }.toString()
+
+        val request = Request.Builder()
+            .url("$supabaseUrl/functions/v1/vtpass-bills")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Accept", "application/json")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        try {
+            edgeFunctionClient.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty().trim()
+                if (!response.isSuccessful) {
+                    val detail = extractEdgeFunctionError(rawBody).ifBlank { response.message }
+                    return@withContext Result.failure(IllegalStateException(detail))
+                }
+                if (rawBody.isBlank()) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Empty response from VTpass customer lookup.")
+                    )
+                }
+                val parsed = ledgerJson.decodeFromString<VtpassVerifyResult>(rawBody)
+                if (parsed.status.equals("error", ignoreCase = true) || parsed.customerName.isBlank()) {
+                    val detail = extractEdgeFunctionError(rawBody).ifBlank {
+                        "Unable to verify meter or smartcard details."
+                    }
+                    return@withContext Result.failure(IllegalStateException(detail))
+                }
+                Result.success(parsed)
+            }
+        } catch (e: Exception) {
+            Log.e("SupabaseLedgerRepo", "verifyVtpassBiller failed: ${e.message}", e)
+            Result.failure(
+                IllegalStateException(e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName, e)
+            )
+        }
+    }
+
+    suspend fun payVtpassBill(
+        billType: String,
+        serviceId: String,
+        amountNgn: Double,
+        phone: String,
+        billersCode: String,
+        variationCode: String? = null,
+        planName: String? = null,
+        customerName: String? = null,
+        meterType: String? = null,
+        subscriptionType: String? = null,
+        idempotencyKey: String,
+        pinOrBiometricVerified: Boolean = true
+    ): Result<VtpassPayResponse> = withContext(Dispatchers.IO) {
+        val cleanType = billType.trim().uppercase()
+        val cleanService = serviceId.trim()
+        val cleanPhone = phone.trim()
+        val cleanBillersCode = billersCode.trim()
+
+        if (cleanService.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Please select a biller service."))
+        }
+        if (amountNgn.isNaN() || amountNgn.isInfinite() || amountNgn <= 0.0) {
+            return@withContext Result.failure(IllegalArgumentException("Please enter a valid payment amount."))
+        }
+        if (!pinOrBiometricVerified) {
+            return@withContext Result.failure(
+                IllegalStateException("Payment must be authorized via Transaction PIN or Biometrics.")
+            )
+        }
+
+        val accessToken = resolveSessionAccessToken()
+            ?: return@withContext Result.failure(
+                IllegalStateException("Missing authenticated session token. Please sign in again.")
+            )
+
+        val supabaseUrl = RimontSupabaseClient.getSupabaseUrl().trimEnd('/')
+        if (supabaseUrl.isBlank()) {
+            return@withContext Result.failure(
+                IllegalStateException("Supabase project configuration is incomplete.")
+            )
+        }
+
+        val payload = buildJsonObject {
+            put("action", "pay")
+            put("bill_type", cleanType)
+            put("serviceID", cleanService)
+            put("amount", amountNgn)
+            put("phone", cleanPhone)
+            put("billersCode", cleanBillersCode)
+            if (!variationCode.isNullOrBlank()) put("variation_code", variationCode.trim())
+            if (!planName.isNullOrBlank()) put("plan_name", planName.trim())
+            if (!customerName.isNullOrBlank()) put("customer_name", customerName.trim())
+            if (!meterType.isNullOrBlank()) put("type", meterType.trim().lowercase())
+            if (!subscriptionType.isNullOrBlank()) put("subscription_type", subscriptionType.trim().lowercase())
+            put("idempotency_key", idempotencyKey)
+            put("pin_or_biometric_verified", true)
+        }.toString()
+
+        val request = Request.Builder()
+            .url("$supabaseUrl/functions/v1/vtpass-bills")
+            .addHeader("Authorization", "Bearer $accessToken")
+            .addHeader("Content-Type", "application/json")
+            .addHeader("Accept", "application/json")
+            .addHeader("X-Idempotency-Key", idempotencyKey)
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        try {
+            edgeFunctionClient.newCall(request).execute().use { response ->
+                val rawBody = response.body?.string().orEmpty().trim()
+                if (!response.isSuccessful) {
+                    val detail = extractEdgeFunctionError(rawBody).ifBlank { response.message }
+                    return@withContext Result.failure(IllegalStateException(detail))
+                }
+                if (rawBody.isBlank()) {
+                    return@withContext Result.failure(
+                        IllegalStateException("Empty response from bill payment service.")
+                    )
+                }
+                val parsed = ledgerJson.decodeFromString<VtpassPayResponse>(rawBody)
+                if (parsed.status.equals("error", ignoreCase = true) ||
+                    parsed.status.equals("failed", ignoreCase = true)
+                ) {
+                    val detail = extractEdgeFunctionError(rawBody).ifBlank { "Bill payment failed." }
+                    return@withContext Result.failure(IllegalStateException(detail))
+                }
+                Result.success(parsed)
+            }
+        } catch (e: Exception) {
+            Log.e("SupabaseLedgerRepo", "payVtpassBill failed: ${e.message}", e)
             Result.failure(
                 IllegalStateException(e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName, e)
             )

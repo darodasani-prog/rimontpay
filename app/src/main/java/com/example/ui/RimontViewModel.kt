@@ -25,6 +25,9 @@ import com.example.data.repository.SupabaseLedgerRepository
 import com.example.data.repository.SupabaseUserSession
 import com.example.data.repository.TransferRecipientDto
 import com.example.data.repository.VirtualAccountResponse
+import com.example.data.repository.VtpassPayResponse
+import com.example.data.repository.VtpassVariationOption
+import com.example.data.repository.VtpassVerifyResult
 import com.example.data.repository.VtuCheckoutResponse
 import com.example.data.repository.VtuOrderRecord
 import com.example.data.TransactionItem
@@ -77,11 +80,14 @@ class RimontViewModel @JvmOverloads constructor(
     private val bankWithdrawalMutex = Mutex()
     private val airtimeMutex = Mutex()
     private val vtuCheckoutMutex = Mutex()
+    private val billPaymentMutex = Mutex()
     private val pinMutationMutex = Mutex()
     private var pendingP2pTransferSignature: String? = null
     private var pendingP2pIdempotencyKey: String? = null
     private var pendingBankTransferSignature: String? = null
     private var pendingBankIdempotencyKey: String? = null
+    private var pendingBillPaymentSignature: String? = null
+    private var pendingBillPaymentIdempotencyKey: String? = null
 
     // Volatile StateFlow for user authentication session lifecycle
     private val _authState = MutableStateFlow<AuthState>(AuthState.Unauthenticated)
@@ -162,9 +168,30 @@ class RimontViewModel @JvmOverloads constructor(
 
     private var vtuPollingJob: kotlinx.coroutines.Job? = null
     private var fetchPlansJob: kotlinx.coroutines.Job? = null
+    private var fetchVtpassDataJob: kotlinx.coroutines.Job? = null
+    private var fetchVtpassCableJob: kotlinx.coroutines.Job? = null
     private var fetchBanksJob: kotlinx.coroutines.Job? = null
     private var bankResolveJob: kotlinx.coroutines.Job? = null
     private var p2pResolveJob: kotlinx.coroutines.Job? = null
+
+    // Live VTpass Variations (Data Bundles & Cable TV Bouquets)
+    private val _vtpassDataPlans = MutableStateFlow<List<VtpassVariationOption>>(emptyList())
+    val vtpassDataPlans: StateFlow<List<VtpassVariationOption>> = _vtpassDataPlans.asStateFlow()
+
+    private val _isLoadingVtpassDataPlans = MutableStateFlow(false)
+    val isLoadingVtpassDataPlans: StateFlow<Boolean> = _isLoadingVtpassDataPlans.asStateFlow()
+
+    private val _vtpassDataPlansError = MutableStateFlow<String?>(null)
+    val vtpassDataPlansError: StateFlow<String?> = _vtpassDataPlansError.asStateFlow()
+
+    private val _vtpassCablePlans = MutableStateFlow<List<VtpassVariationOption>>(emptyList())
+    val vtpassCablePlans: StateFlow<List<VtpassVariationOption>> = _vtpassCablePlans.asStateFlow()
+
+    private val _isLoadingVtpassCablePlans = MutableStateFlow(false)
+    val isLoadingVtpassCablePlans: StateFlow<Boolean> = _isLoadingVtpassCablePlans.asStateFlow()
+
+    private val _vtpassCablePlansError = MutableStateFlow<String?>(null)
+    val vtpassCablePlansError: StateFlow<String?> = _vtpassCablePlansError.asStateFlow()
 
     private val bankDirectoryPrefs by lazy {
         getApplication<Application>().getSharedPreferences("rimont_nigerian_banks_cache", android.content.Context.MODE_PRIVATE)
@@ -1800,27 +1827,142 @@ class RimontViewModel @JvmOverloads constructor(
         }
     }
 
-    // Verify Electricity Meter Number via VTpass API
-    fun verifyElectricityMeter(
-        provider: String,
-        meterNumber: String,
-        onResult: (Boolean, String) -> Unit
-    ) {
-        viewModelScope.launch {
-            val res = repository.verifyElectricityMeter(provider, meterNumber)
-            onResult(res.first, res.second)
+    fun resolveVtpassServiceId(billType: String, provider: String): String {
+        val typeUpper = billType.trim().uppercase()
+        val p = provider.trim().lowercase()
+        return when (typeUpper) {
+            "AIRTIME" -> when {
+                p.contains("mtn") -> "mtn"
+                p.contains("airtel") -> "airtel"
+                p.contains("glo") -> "glo"
+                p.contains("9mobile") || p.contains("etisalat") -> "etisalat"
+                else -> p
+            }
+            "DATA" -> when {
+                p.endsWith("-data") -> p
+                p.contains("mtn") -> "mtn-data"
+                p.contains("airtel") -> "airtel-data"
+                p.contains("glo") -> "glo-data"
+                p.contains("9mobile") || p.contains("etisalat") -> "etisalat-data"
+                else -> p
+            }
+            "CABLE" -> when {
+                p.contains("dstv") -> "dstv"
+                p.contains("gotv") -> "gotv"
+                p.contains("startimes") -> "startimes"
+                p.contains("showmax") -> "showmax"
+                else -> p
+            }
+            "ELECTRICITY" -> when {
+                p.endsWith("-electric") -> p
+                p.contains("ikeja") || p.contains("ikedc") -> "ikeja-electric"
+                p.contains("eko") || p.contains("ekedc") -> "eko-electric"
+                p.contains("abuja") || p.contains("aedc") -> "abuja-electric"
+                p.contains("kano") || p.contains("kedco") -> "kano-electric"
+                p.contains("ibadan") || p.contains("ibedc") -> "ibadan-electric"
+                p.contains("port harcourt") || p.contains("portharcourt") || p.contains("phed") -> "portharcourt-electric"
+                p.contains("jos") || p.contains("jed") -> "jos-electric"
+                p.contains("kaduna") || p.contains("kaedco") -> "kaduna-electric"
+                p.contains("enugu") || p.contains("eedc") -> "enugu-electric"
+                p.contains("benin") || p.contains("bedc") -> "benin-electric"
+                p.contains("yola") || p.contains("yedc") -> "yola-electric"
+                p.contains("aba") || p.contains("abapower") -> "aba-electric"
+                else -> p
+            }
+            else -> p
         }
     }
 
-    // Verify Cable Smartcard via VTpass API
+    fun loadVtpassVariations(billType: String, provider: String) {
+        val cleanType = billType.trim().uppercase()
+        val serviceId = resolveVtpassServiceId(cleanType, provider)
+        if (cleanType == "DATA") {
+            fetchVtpassDataJob?.cancel()
+            fetchVtpassDataJob = viewModelScope.launch {
+                _isLoadingVtpassDataPlans.value = true
+                _vtpassDataPlansError.value = null
+                supabaseLedgerRepository.fetchVtpassVariations("DATA", serviceId).fold(
+                    onSuccess = { res ->
+                        _vtpassDataPlans.value = res.variations
+                    },
+                    onFailure = { err ->
+                        _vtpassDataPlans.value = emptyList()
+                        _vtpassDataPlansError.value = err.message?.takeIf { it.isNotBlank() }
+                            ?: "Unable to load $provider data bundles."
+                    }
+                )
+                _isLoadingVtpassDataPlans.value = false
+            }
+        } else if (cleanType == "CABLE") {
+            fetchVtpassCableJob?.cancel()
+            fetchVtpassCableJob = viewModelScope.launch {
+                _isLoadingVtpassCablePlans.value = true
+                _vtpassCablePlansError.value = null
+                supabaseLedgerRepository.fetchVtpassVariations("CABLE", serviceId).fold(
+                    onSuccess = { res ->
+                        _vtpassCablePlans.value = res.variations
+                    },
+                    onFailure = { err ->
+                        _vtpassCablePlans.value = emptyList()
+                        _vtpassCablePlansError.value = err.message?.takeIf { it.isNotBlank() }
+                            ?: "Unable to load $provider bouquets."
+                    }
+                )
+                _isLoadingVtpassCablePlans.value = false
+            }
+        }
+    }
+
+    // Verify Electricity Meter Number via live VTpass Edge Function
+    fun verifyElectricityMeter(
+        provider: String,
+        meterNumber: String,
+        meterType: String = "prepaid",
+        onResult: (Boolean, String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val serviceId = resolveVtpassServiceId("ELECTRICITY", provider)
+            supabaseLedgerRepository.verifyVtpassBiller(
+                billType = "ELECTRICITY",
+                serviceId = serviceId,
+                billersCode = meterNumber.trim(),
+                type = meterType.lowercase()
+            ).fold(
+                onSuccess = { verified ->
+                    val display = listOfNotNull(
+                        verified.customerName.takeIf { it.isNotBlank() },
+                        verified.address?.takeIf { it.isNotBlank() }
+                    ).joinToString(" • ")
+                    onResult(true, display)
+                },
+                onFailure = { error ->
+                    onResult(false, error.message?.takeIf { it.isNotBlank() } ?: "Meter verification failed.")
+                }
+            )
+        }
+    }
+
+    // Verify Cable Smartcard via live VTpass Edge Function
     fun verifyCableSmartcard(
         provider: String,
         smartcard: String,
         onResult: (Boolean, String) -> Unit
     ) {
         viewModelScope.launch {
-            val res = repository.verifyCableSmartcard(provider, smartcard)
-            onResult(res.first, res.second)
+            val serviceId = resolveVtpassServiceId("CABLE", provider)
+            supabaseLedgerRepository.verifyVtpassBiller(
+                billType = "CABLE",
+                serviceId = serviceId,
+                billersCode = smartcard.trim()
+            ).fold(
+                onSuccess = { verified ->
+                    val bouquetNote = verified.currentBouquet?.takeIf { it.isNotBlank() }?.let { " • Current: $it" }.orEmpty()
+                    onResult(true, "${verified.customerName}$bouquetNote")
+                },
+                onFailure = { error ->
+                    onResult(false, error.message?.takeIf { it.isNotBlank() } ?: "Smartcard verification failed.")
+                }
+            )
         }
     }
 
@@ -2895,87 +3037,272 @@ class RimontViewModel @JvmOverloads constructor(
         }
     }
 
-    // Buy Airtime
-    fun purchaseAirtime(amount: Double, phone: String, network: String) {
+    private fun executeVtpassBillPayment(
+        billType: String,
+        serviceId: String,
+        amount: Double,
+        phone: String,
+        billersCode: String,
+        variationCode: String? = null,
+        planName: String? = null,
+        customerName: String? = null,
+        meterType: String? = null,
+        subscriptionType: String? = null,
+        pinOrBiometricVerified: Boolean = true,
+        successTitle: String,
+        successDescriptionBuilder: (VtpassPayResponse) -> String
+    ) {
+        if (!billPaymentMutex.tryLock()) {
+            Log.w("RimontViewModel", "Bill payment already in progress; duplicate submission ignored.")
+            return
+        }
         viewModelScope.launch {
-            _transactionStatus.value = TransactionStatus.Loading
-            val result = repository.purchaseAirtime(amount, phone, network)
-            if (result.first) {
-                _transactionStatus.value = TransactionStatus.Success(
-                    id = "TXN-${UUID.randomUUID().toString().substring(0, 8).uppercase()}",
-                    type = "AIRTIME",
-                    amount = amount,
-                    title = "Airtime Purchase Successful",
-                    description = "₦${String.format("%,.2f", amount)} $network airtime sent to $phone. You earned 2% cashback!",
-                    reference = result.second
+            try {
+                val session = currentSupabaseSession
+                if (session == null) {
+                    _transactionStatus.value = TransactionStatus.Error(
+                        "Your session has expired. Please sign in again."
+                    )
+                    return@launch
+                }
+                if (!pinOrBiometricVerified) {
+                    _transactionStatus.value = TransactionStatus.Error(
+                        "Bill payment must be authorized via Transaction PIN or Biometrics."
+                    )
+                    return@launch
+                }
+
+                val signature = "$billType|$serviceId|$billersCode|$amount|${variationCode.orEmpty()}"
+                val idempotencyKey = if (pendingBillPaymentSignature == signature && pendingBillPaymentIdempotencyKey != null) {
+                    pendingBillPaymentIdempotencyKey!!
+                } else {
+                    "vtpass-${UUID.randomUUID()}".also { newKey ->
+                        pendingBillPaymentSignature = signature
+                        pendingBillPaymentIdempotencyKey = newKey
+                    }
+                }
+
+                _transactionStatus.value = TransactionStatus.Loading
+                val result = supabaseLedgerRepository.payVtpassBill(
+                    billType = billType,
+                    serviceId = serviceId,
+                    amountNgn = amount,
+                    phone = phone,
+                    billersCode = billersCode,
+                    variationCode = variationCode,
+                    planName = planName,
+                    customerName = customerName,
+                    meterType = meterType,
+                    subscriptionType = subscriptionType,
+                    idempotencyKey = idempotencyKey,
+                    pinOrBiometricVerified = true
                 )
-            } else {
-                _transactionStatus.value = TransactionStatus.Error(result.second)
+
+                result.fold(
+                    onSuccess = { response ->
+                        pendingBillPaymentSignature = null
+                        pendingBillPaymentIdempotencyKey = null
+                        try {
+                            supabaseLedgerRepository.updateLocalWalletBalance(
+                                userId = session.userId,
+                                newBalance = response.resolvedBalance
+                            )
+                        } catch (e: Exception) {
+                            Log.w("RimontViewModel", "Local wallet update warning after bill pay: ${e.message}")
+                        }
+                        val syncResult = supabaseLedgerRepository.syncAccountFromCloud(session)
+                        if (syncResult.isFailure) {
+                            Log.w("RimontViewModel", "Post-bill sync warning: ${syncResult.exceptionOrNull()?.message}")
+                        }
+                        _transactionStatus.value = TransactionStatus.Success(
+                            id = response.journalId ?: "TXN-${UUID.randomUUID().toString().substring(0, 8).uppercase()}",
+                            type = billType,
+                            amount = response.amount.takeIf { it > 0.0 } ?: amount,
+                            title = successTitle,
+                            description = successDescriptionBuilder(response),
+                            reference = response.reference.ifBlank { response.requestId },
+                            token = response.effectiveToken,
+                            fee = response.feeCharged,
+                            totalDebited = response.totalDebited.takeIf { it > 0.0 } ?: (amount + response.feeCharged),
+                            units = response.units
+                        )
+                    },
+                    onFailure = { error ->
+                        pendingBillPaymentSignature = null
+                        pendingBillPaymentIdempotencyKey = null
+                        supabaseLedgerRepository.syncAccountFromCloud(session)
+                        _transactionStatus.value = TransactionStatus.Error(
+                            error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName
+                        )
+                    }
+                )
+            } catch (e: Exception) {
+                pendingBillPaymentSignature = null
+                pendingBillPaymentIdempotencyKey = null
+                Log.e("RimontViewModel", "Unexpected exception in executeVtpassBillPayment", e)
+                _transactionStatus.value = TransactionStatus.Error(
+                    e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName
+                )
+            } finally {
+                billPaymentMutex.unlock()
             }
         }
     }
 
-    // Buy Data Bundle
+    // Buy Airtime via live VTpass Edge Function
+    fun purchaseAirtime(
+        amount: Double,
+        phone: String,
+        network: String,
+        pinOrBiometricVerified: Boolean = true
+    ) {
+        val serviceId = resolveVtpassServiceId("AIRTIME", network)
+        executeVtpassBillPayment(
+            billType = "AIRTIME",
+            serviceId = serviceId,
+            amount = amount,
+            phone = phone,
+            billersCode = phone,
+            pinOrBiometricVerified = pinOrBiometricVerified,
+            successTitle = "Airtime Purchase Successful",
+            successDescriptionBuilder = {
+                "₦${String.format(java.util.Locale.US, "%,.2f", amount)} $network airtime delivered to $phone."
+            }
+        )
+    }
+
+    // Buy Data Bundle via live VTpass variation
+    fun purchaseData(
+        plan: VtpassVariationOption,
+        network: String,
+        phone: String,
+        pinOrBiometricVerified: Boolean = true
+    ) {
+        val serviceId = resolveVtpassServiceId("DATA", network)
+        executeVtpassBillPayment(
+            billType = "DATA",
+            serviceId = serviceId,
+            amount = plan.effectiveAmount,
+            phone = phone,
+            billersCode = phone,
+            variationCode = plan.variationCode,
+            planName = plan.name,
+            pinOrBiometricVerified = pinOrBiometricVerified,
+            successTitle = "Data Bundle Activated",
+            successDescriptionBuilder = {
+                "${plan.name} delivered to $phone."
+            }
+        )
+    }
+
+    // Legacy signature overload forwarding to live VTpass Edge Function
     fun purchaseData(plan: BillerPlan, phone: String) {
-        viewModelScope.launch {
-            _transactionStatus.value = TransactionStatus.Loading
-            val result = repository.purchaseDataBundle(plan, phone)
-            if (result.first) {
-                _transactionStatus.value = TransactionStatus.Success(
-                    id = "TXN-${UUID.randomUUID().toString().substring(0, 8).uppercase()}",
-                    type = "DATA",
-                    amount = plan.price,
-                    title = "Data Purchase Successful",
-                    description = "${plan.planName} sent to $phone. You earned 2% cashback!",
-                    reference = result.second
-                )
-            } else {
-                _transactionStatus.value = TransactionStatus.Error(result.second)
+        val serviceId = resolveVtpassServiceId("DATA", plan.providerName)
+        executeVtpassBillPayment(
+            billType = "DATA",
+            serviceId = serviceId,
+            amount = plan.price,
+            phone = phone,
+            billersCode = phone,
+            variationCode = plan.id,
+            planName = plan.planName,
+            pinOrBiometricVerified = true,
+            successTitle = "Data Bundle Activated",
+            successDescriptionBuilder = {
+                "${plan.planName} delivered to $phone."
             }
-        }
+        )
     }
 
-    // Pay Electricity Bill
-    fun payElectricity(provider: String, meterNumber: String, amount: Double) {
-        viewModelScope.launch {
-            _transactionStatus.value = TransactionStatus.Loading
-            val res = repository.purchaseElectricity(provider, meterNumber, amount)
-            if (res.first) {
-                val ref = res.second.first
-                val token = res.second.second
-                _transactionStatus.value = TransactionStatus.Success(
-                    id = "TXN-${UUID.randomUUID().toString().substring(0, 8).uppercase()}",
-                    type = "ELECTRICITY",
-                    amount = amount,
-                    title = "Electricity Payment Successful",
-                    description = "Bill payment of ₦${String.format("%,.2f", amount)} processed for $provider meter $meterNumber.",
-                    reference = ref,
-                    token = token
-                )
-            } else {
-                _transactionStatus.value = TransactionStatus.Error(res.second.first)
+    // Pay Electricity Bill via live VTpass Edge Function
+    fun payElectricity(
+        provider: String,
+        meterNumber: String,
+        amount: Double,
+        meterType: String = "prepaid",
+        customerName: String? = null,
+        phone: String? = null,
+        pinOrBiometricVerified: Boolean = true
+    ) {
+        val serviceId = resolveVtpassServiceId("ELECTRICITY", provider)
+        val effectivePhone = phone?.takeIf { it.isNotBlank() }
+            ?: userProfile.value?.phoneNumber?.takeIf { it.isNotBlank() }
+            ?: currentSupabaseSession?.phone?.takeIf { it.isNotBlank() }
+            ?: "08000000000"
+        val cleanType = meterType.trim().lowercase().let { if (it == "postpaid") "postpaid" else "prepaid" }
+        executeVtpassBillPayment(
+            billType = "ELECTRICITY",
+            serviceId = serviceId,
+            amount = amount,
+            phone = effectivePhone,
+            billersCode = meterNumber.trim(),
+            variationCode = cleanType,
+            planName = "$provider (${cleanType.replaceFirstChar { it.uppercase() }})",
+            customerName = customerName,
+            meterType = cleanType,
+            pinOrBiometricVerified = pinOrBiometricVerified,
+            successTitle = "Electricity Payment Successful",
+            successDescriptionBuilder = { res ->
+                val target = customerName?.takeIf { it.isNotBlank() }?.let { "$it ($meterNumber)" } ?: meterNumber
+                val tokenNote = res.effectiveToken?.let { " Token: $it." }.orEmpty()
+                "₦${String.format(java.util.Locale.US, "%,.2f", amount)} $provider payment completed for $target.$tokenNote"
             }
-        }
+        )
     }
 
-    // Buy Cable TV
+    // Buy Cable TV via live VTpass variation
+    fun purchaseCable(
+        plan: VtpassVariationOption,
+        provider: String,
+        smartcard: String,
+        customerName: String? = null,
+        phone: String? = null,
+        pinOrBiometricVerified: Boolean = true
+    ) {
+        val serviceId = resolveVtpassServiceId("CABLE", provider)
+        val effectivePhone = phone?.takeIf { it.isNotBlank() }
+            ?: userProfile.value?.phoneNumber?.takeIf { it.isNotBlank() }
+            ?: currentSupabaseSession?.phone?.takeIf { it.isNotBlank() }
+            ?: "08000000000"
+        executeVtpassBillPayment(
+            billType = "CABLE",
+            serviceId = serviceId,
+            amount = plan.effectiveAmount,
+            phone = effectivePhone,
+            billersCode = smartcard.trim(),
+            variationCode = plan.variationCode,
+            planName = plan.name,
+            customerName = customerName,
+            subscriptionType = "change",
+            pinOrBiometricVerified = pinOrBiometricVerified,
+            successTitle = "Cable TV Subscription Successful",
+            successDescriptionBuilder = {
+                "${plan.name} activated for $provider card $smartcard."
+            }
+        )
+    }
+
+    // Legacy signature overload forwarding to live VTpass Edge Function
     fun purchaseCable(plan: BillerPlan, smartcard: String) {
-        viewModelScope.launch {
-            _transactionStatus.value = TransactionStatus.Loading
-            val result = repository.purchaseCableTV(plan, smartcard)
-            if (result.first) {
-                _transactionStatus.value = TransactionStatus.Success(
-                    id = "TXN-${UUID.randomUUID().toString().substring(0, 8).uppercase()}",
-                    type = "CABLE",
-                    amount = plan.price,
-                    title = "Cable TV Payment Successful",
-                    description = "Subscription plan ${plan.planName} has been activated for card $smartcard.",
-                    reference = result.second
-                )
-            } else {
-                _transactionStatus.value = TransactionStatus.Error(result.second)
+        val serviceId = resolveVtpassServiceId("CABLE", plan.providerName)
+        val effectivePhone = userProfile.value?.phoneNumber?.takeIf { it.isNotBlank() }
+            ?: currentSupabaseSession?.phone?.takeIf { it.isNotBlank() }
+            ?: "08000000000"
+        executeVtpassBillPayment(
+            billType = "CABLE",
+            serviceId = serviceId,
+            amount = plan.price,
+            phone = effectivePhone,
+            billersCode = smartcard.trim(),
+            variationCode = plan.id,
+            planName = plan.planName,
+            subscriptionType = "change",
+            pinOrBiometricVerified = true,
+            successTitle = "Cable TV Subscription Successful",
+            successDescriptionBuilder = {
+                "Subscription plan ${plan.planName} activated for card $smartcard."
             }
-        }
+        )
     }
 
     // Retrieve biller plans dynamically (Airtime/Data/Cable)
@@ -3022,7 +3349,10 @@ sealed class TransactionStatus {
         val title: String,
         val description: String,
         val reference: String,
-        val token: String? = null
+        val token: String? = null,
+        val fee: Double = 0.0,
+        val totalDebited: Double = amount,
+        val units: String? = null
     ) : TransactionStatus()
     data class Error(val message: String) : TransactionStatus()
 }
