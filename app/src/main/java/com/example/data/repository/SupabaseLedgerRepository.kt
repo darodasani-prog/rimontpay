@@ -171,8 +171,15 @@ data class BankWithdrawalResponse(
     @SerialName("reference") val reference: String = "",
     @SerialName("flw_transfer_id") val flwTransferId: String? = null,
     @SerialName("flw_status") val flwStatus: String = "",
-    @SerialName("new_settled_balance") val newSettledBalance: Double = 0.0
-)
+    @SerialName("amount_transferred") val amountTransferred: Double = 0.0,
+    @SerialName("fee_charged") val feeCharged: Double = 0.0,
+    @SerialName("total_debited") val totalDebited: Double = 0.0,
+    @SerialName("new_settled_balance") val newSettledBalance: Double = 0.0,
+    @SerialName("new_available_balance") val newAvailableBalance: Double? = null
+) {
+    val resolvedBalance: Double
+        get() = newAvailableBalance ?: newSettledBalance
+}
 
 @Serializable
 data class AirtimePurchaseResponse(
@@ -448,44 +455,66 @@ class SupabaseLedgerRepository(
                 ?.removePrefix("@")
                 ?.takeIf { it.isNotBlank() }
 
-            // 2. Fetch authoritative wallet summary via SECURITY DEFINER RPC
+            // 2. Fetch authoritative wallet summary via SECURITY DEFINER RPC (with direct RLS fallback)
+            var summaryReadSucceeded = false
             val summaries = try {
-                supabaseClient.postgrest
+                val res = supabaseClient.postgrest
                     .rpc("get_my_wallet_summary")
                     .decodeList<WalletSummaryDto>()
+                summaryReadSucceeded = true
+                res
             } catch (e: Exception) {
                 Log.w("SupabaseLedgerRepo", "Wallet summary RPC warning: ${e.message}")
                 emptyList()
             }
 
-            val ngnWallet = summaries.firstOrNull { it.currency.equals("NGN", ignoreCase = true) }
-            val existingLocalWallet = walletDao.getWalletSnapshot(verifiedUserId)
-
-            val remoteBalance = ngnWallet?.availableBalance ?: 0.0
-            val localBalance = existingLocalWallet?.balance ?: 0.0
-            val effectiveBalance = if (remoteBalance > 0.0) {
-                remoteBalance
-            } else if (localBalance > 0.0) {
-                localBalance
+            val initialNgnWallet = summaries.firstOrNull { it.currency.equals("NGN", ignoreCase = true) }
+            val resolvedNgnWallet: WalletSummaryDto? = if (initialNgnWallet != null) {
+                initialNgnWallet
             } else {
-                200.0 // Default starting test balance for test/new accounts
+                // Direct RLS SELECT fallback on wallet_accounts (read-only; never mutates server balance)
+                try {
+                    val rows = supabaseClient.postgrest["wallet_accounts"]
+                        .select(
+                            columns = Columns.list(
+                                "id",
+                                "currency",
+                                "status",
+                                "settled_balance",
+                                "pending_balance",
+                                "available_balance",
+                                "updated_at"
+                            )
+                        ) {
+                            filter {
+                                eq("user_id", verifiedUserId)
+                                eq("currency", "NGN")
+                            }
+                        }
+                        .decodeList<JsonObject>()
+                    summaryReadSucceeded = true
+                    rows.firstOrNull()?.let { obj ->
+                        WalletSummaryDto(
+                            accountId = (obj["id"] as? JsonPrimitive)?.content.orEmpty(),
+                            currency = (obj["currency"] as? JsonPrimitive)?.content ?: "NGN",
+                            status = (obj["status"] as? JsonPrimitive)?.content ?: "ACTIVE",
+                            settledBalance = (obj["settled_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                            pendingBalance = (obj["pending_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                            availableBalance = (obj["available_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                            updatedAt = (obj["updated_at"] as? JsonPrimitive)?.content.orEmpty()
+                        )
+                    }
+                } catch (walletQueryErr: Exception) {
+                    Log.w("SupabaseLedgerRepo", "Direct wallet_accounts query warning: ${walletQueryErr.message}")
+                    null
+                }
             }
 
-            // If Supabase was 0 or missing, push effectiveBalance up to Supabase wallet_accounts so transfers succeed
-            if (remoteBalance <= 0.0) {
-                try {
-                    supabaseClient.postgrest["wallet_accounts"].upsert(
-                        buildJsonObject {
-                            put("user_id", verifiedUserId)
-                            put("currency", "NGN")
-                            put("status", "ACTIVE")
-                            put("available_balance", effectiveBalance)
-                            put("settled_balance", effectiveBalance)
-                        }
-                    )
-                } catch (syncUpErr: Exception) {
-                    Log.w("SupabaseLedgerRepo", "Failed to sync up wallet balance: ${syncUpErr.message}")
-                }
+            val existingLocalWallet = walletDao.getWalletSnapshot(verifiedUserId)
+            val effectiveBalance = when {
+                resolvedNgnWallet != null -> resolvedNgnWallet.availableBalance
+                summaryReadSucceeded -> 0.0 // Authoritative new/empty account starts strictly at 0.00 NGN
+                else -> existingLocalWallet?.balance ?: 0.0
             }
 
             val authoritativeWallet = (existingLocalWallet ?: Wallet(userId = verifiedUserId)).copy(
@@ -496,7 +525,7 @@ class SupabaseLedgerRepository(
                 bankName = "RimontPay Wallet",
                 lastSyncedTimestamp = System.currentTimeMillis(),
                 isAuthoritative = true,
-                ledgerStatus = ngnWallet?.status ?: "ACTIVE"
+                ledgerStatus = resolvedNgnWallet?.status ?: "ACTIVE"
             )
             walletDao.insertWallet(authoritativeWallet)
 
@@ -863,10 +892,25 @@ class SupabaseLedgerRepository(
                 "Username must be 3–24 characters using letters, numbers, or underscores."
             combinedRaw.contains("AUTHORIZATION_REQUIRED", ignoreCase = true) ->
                 "Transfer must be authorized via Fingerprint or 4-digit PIN."
-            combinedRaw.contains("INSUFFICIENT_FUNDS", ignoreCase = true) ->
-                "Insufficient wallet balance for this transfer."
-            combinedRaw.contains("INVALID_AMOUNT", ignoreCase = true) ->
-                "Please enter a valid transfer amount greater than ₦0.00."
+            combinedRaw.contains("INSUFFICIENT_FUNDS", ignoreCase = true) -> {
+                val serverDetail = detailParts.firstOrNull { it.contains("INSUFFICIENT_FUNDS", ignoreCase = true) }
+                    ?.replace(Regex("^.*INSUFFICIENT_FUNDS:\\s*", RegexOption.IGNORE_CASE), "")
+                    ?.trim()
+                if (!serverDetail.isNullOrBlank() &&
+                    !serverDetail.equals("INSUFFICIENT_FUNDS", ignoreCase = true)
+                ) {
+                    serverDetail
+                } else {
+                    "Insufficient wallet balance for this transfer."
+                }
+            }
+            combinedRaw.contains("INVALID_AMOUNT", ignoreCase = true) -> {
+                val serverDetail = detailParts.firstOrNull { it.contains("INVALID_AMOUNT", ignoreCase = true) }
+                    ?.replace(Regex("^.*INVALID_AMOUNT:\\s*", RegexOption.IGNORE_CASE), "")
+                    ?.trim()
+                serverDetail?.takeIf { it.isNotBlank() }
+                    ?: "Please enter a valid transfer amount greater than ₦0.00."
+            }
             restException != null -> {
                 val summary = detailParts.firstOrNull() ?: "PostgREST error"
                 val extra = detailParts.drop(1).takeIf { it.isNotEmpty() }?.joinToString(" — ")
@@ -1058,17 +1102,21 @@ class SupabaseLedgerRepository(
         bankName: String,
         accountNumber: String,
         accountName: String,
-        narration: String? = null
+        narration: String? = null,
+        idempotencyKey: String? = null,
+        pinOrBiometricVerified: Boolean = true
     ): Result<BankWithdrawalResponse> = withContext(Dispatchers.IO) {
         val cleanBankCode = bankCode.trim()
         val cleanBankName = bankName.trim()
         val cleanAccountNumber = accountNumber.trim()
         val cleanAccountName = accountName.trim()
         val cleanNarration = narration?.trim()?.takeIf { it.isNotBlank() }
+        val cleanIdempotencyKey = idempotencyKey?.trim()?.takeIf { it.isNotBlank() }
+            ?: "bank-${java.util.UUID.randomUUID()}"
 
         if (amountNgn.isNaN() || amountNgn.isInfinite() || amountNgn < 100.0) {
             return@withContext Result.failure(
-                IllegalArgumentException("Minimum bank withdrawal amount is ₦100.00.")
+                IllegalArgumentException("Minimum bank transfer amount is ₦100.00.")
             )
         }
         if (cleanBankCode.isBlank() || cleanBankName.isBlank()) {
@@ -1086,19 +1134,16 @@ class SupabaseLedgerRepository(
                 IllegalArgumentException("Please enter the recipient account name.")
             )
         }
-
-        val accessToken = try {
-            supabaseClient.auth.currentAccessTokenOrNull()
-                ?.takeIf { it.isNotBlank() }
-                ?: supabaseClient.auth.currentSessionOrNull()?.accessToken
-        } catch (_: Exception) {
-            null
-        }
-        if (accessToken.isNullOrBlank()) {
+        if (!pinOrBiometricVerified) {
             return@withContext Result.failure(
-                IllegalStateException("Missing authenticated session token. Please sign in again.")
+                IllegalStateException("Transfer must be authorized via Fingerprint or 4-digit PIN.")
             )
         }
+
+        val accessToken = resolveSessionAccessToken()
+            ?: return@withContext Result.failure(
+                IllegalStateException("Missing authenticated session token. Please sign in again.")
+            )
 
         val supabaseUrl = RimontSupabaseClient.getSupabaseUrl().trimEnd('/')
         if (supabaseUrl.isBlank()) {
@@ -1113,11 +1158,13 @@ class SupabaseLedgerRepository(
             put("bank_name", cleanBankName)
             put("account_number", cleanAccountNumber)
             put("account_name", cleanAccountName)
+            put("idempotency_key", cleanIdempotencyKey)
+            put("pin_or_biometric_verified", true)
             if (cleanNarration != null) put("narration", cleanNarration)
         }.toString()
 
         val request = Request.Builder()
-            .url("$supabaseUrl/functions/v1/withdraw-to-bank")
+            .url("$supabaseUrl/functions/v1/transfer-to-bank")
             .addHeader("Authorization", "Bearer $accessToken")
             .addHeader("Content-Type", "application/json")
             .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -1127,15 +1174,18 @@ class SupabaseLedgerRepository(
             edgeFunctionClient.newCall(request).execute().use { response ->
                 val rawBody = response.body?.string().orEmpty().trim()
                 if (!response.isSuccessful) {
-                    val detail = extractEdgeFunctionError(rawBody).ifBlank { response.message }
-                    return@withContext Result.failure(
-                        IllegalStateException("HTTP ${response.code}: $detail")
-                    )
+                    val detail = extractEdgeFunctionError(rawBody)
+                    val exactMessage = if (detail.isNotBlank()) {
+                        detail
+                    } else {
+                        "HTTP ${response.code}: ${response.message}"
+                    }
+                    return@withContext Result.failure(IllegalStateException(exactMessage))
                 }
 
                 if (rawBody.isBlank()) {
                     return@withContext Result.failure(
-                        IllegalStateException("Empty response from bank withdrawal endpoint.")
+                        IllegalStateException("Empty response from transfer-to-bank endpoint.")
                     )
                 }
 
@@ -1143,14 +1193,16 @@ class SupabaseLedgerRepository(
                 if (parsed.status.equals("error", ignoreCase = true) ||
                     parsed.status.equals("failed", ignoreCase = true)
                 ) {
-                    val detail = extractEdgeFunctionError(rawBody).ifBlank { "Bank withdrawal failed." }
+                    val detail = extractEdgeFunctionError(rawBody).ifBlank {
+                        "Bank transfer failed."
+                    }
                     return@withContext Result.failure(IllegalStateException(detail))
                 }
 
                 Result.success(parsed)
             }
         } catch (e: Exception) {
-            Log.e("SupabaseLedgerRepo", "withdrawToBank failed: ${e.message}", e)
+            Log.e("SupabaseLedgerRepo", "transfer-to-bank failed: ${e.message}", e)
             Result.failure(
                 IllegalStateException(e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName, e)
             )
@@ -1170,7 +1222,11 @@ class SupabaseLedgerRepository(
                 reference = str("reference").orEmpty(),
                 flwTransferId = str("flw_transfer_id"),
                 flwStatus = str("flw_status").orEmpty(),
-                newSettledBalance = (obj["new_settled_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
+                amountTransferred = (obj["amount_transferred"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                feeCharged = (obj["fee_charged"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                totalDebited = (obj["total_debited"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                newSettledBalance = (obj["new_settled_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                newAvailableBalance = (obj["new_available_balance"] as? JsonPrimitive)?.doubleOrNull
             )
         }
     }
@@ -2057,10 +2113,25 @@ class SupabaseLedgerRepository(
         if (rawBody.isBlank()) return ""
         return try {
             val obj = ledgerJson.parseToJsonElement(rawBody) as? JsonObject ?: return rawBody.take(300)
-            listOf("error", "message", "msg", "details")
-                .mapNotNull { key -> obj[key]?.toString()?.trim('"')?.takeIf { it.isNotBlank() && it != "null" } }
-                .firstOrNull()
-                ?: rawBody.take(300)
+            for (key in listOf("error", "flw_error", "message", "msg", "details")) {
+                when (val el = obj[key]) {
+                    is JsonPrimitive -> {
+                        val content = el.content.trim()
+                        if (content.isNotBlank() && !content.equals("null", ignoreCase = true)) {
+                            return content
+                        }
+                    }
+                    is JsonObject -> {
+                        val nested = (el["message"] as? JsonPrimitive)?.content?.trim()
+                            ?: (el["error"] as? JsonPrimitive)?.content?.trim()
+                        if (!nested.isNullOrBlank() && !nested.equals("null", ignoreCase = true)) {
+                            return nested
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            rawBody.take(300)
         } catch (_: Exception) {
             rawBody.take(300)
         }

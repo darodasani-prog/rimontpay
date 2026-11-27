@@ -181,6 +181,12 @@ fun TransferScreen(
     }
 
     val parsedAmount = amountText.trim().replace(",", "").toDoubleOrNull() ?: 0.0
+    val bankTransferFee = remember(parsedAmount) {
+        P2pIdentifierUtils.calculateBankTransferFee(parsedAmount)
+    }
+    val totalBankDebit = remember(parsedAmount, bankTransferFee) {
+        if (parsedAmount > 0.0) parsedAmount + bankTransferFee else 0.0
+    }
     val verifiedBankAccount = bankNameResolutionState as? BankNameResolutionState.Verified
     val verifiedP2pRecipient = (p2pLookupState as? P2pLookupState.Verified)?.recipient
 
@@ -205,7 +211,8 @@ fun TransferScreen(
                     bankName = targetBank.name,
                     accountNumber = accountNumber,
                     accountName = verifiedName,
-                    narration = narrationText.trim().ifBlank { null }
+                    narration = narrationText.trim().ifBlank { null },
+                    pinOrBiometricVerified = pinOrBiometricVerified
                 )
             }
         }
@@ -302,7 +309,7 @@ fun TransferScreen(
                             type = "TRANSFER",
                             amount = parsedAmount,
                             title = "Bank Transfer Successful",
-                            description = "${bankState.recipientSummary}\nUpdated Balance: ₦${String.format(Locale.US, "%,.2f", bankState.response.newSettledBalance)}",
+                            description = "${bankState.recipientSummary}\nUpdated Balance: ₦${String.format(Locale.US, "%,.2f", bankState.response.resolvedBalance)}",
                             reference = ref
                         )
                     }
@@ -612,6 +619,16 @@ fun TransferScreen(
                                                 .testTag("p2p_narration_input")
                                         )
 
+                                        if (parsedAmount > 0.0) {
+                                            LiveFeeBreakdownCard(
+                                                amountNgn = parsedAmount,
+                                                feeNgn = 0.0,
+                                                totalDebitNgn = parsedAmount,
+                                                isFree = true,
+                                                modifier = Modifier.testTag("p2p_fee_breakdown_card")
+                                            )
+                                        }
+
                                         val canProceedP2p = verifiedP2pRecipient != null &&
                                             parsedAmount > 0.0 &&
                                             parsedAmount <= availableBalance
@@ -747,7 +764,7 @@ fun TransferScreen(
                                         enter = fadeIn(),
                                         exit = fadeOut()
                                     ) {
-                                        val exceedsBalance = parsedAmount > availableBalance
+                                        val exceedsBalance = totalBankDebit > availableBalance
                                         val belowMinimum = parsedAmount in 0.01..99.99
 
                                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -764,7 +781,7 @@ fun TransferScreen(
                                                 supportingText = {
                                                     when {
                                                         exceedsBalance -> Text(
-                                                            "Insufficient balance (Available: ₦${String.format(Locale.US, "%,.2f", availableBalance)})",
+                                                            "Insufficient balance: Total debit ₦${String.format(Locale.US, "%,.2f", totalBankDebit)} (₦${String.format(Locale.US, "%,.2f", parsedAmount)} + ₦${String.format(Locale.US, "%,.2f", bankTransferFee)} fee) exceeds available ₦${String.format(Locale.US, "%,.2f", availableBalance)}",
                                                             color = VividCrimson
                                                         )
                                                         belowMinimum -> Text(
@@ -772,7 +789,7 @@ fun TransferScreen(
                                                             color = VividCrimson
                                                         )
                                                         else -> Text(
-                                                            "Available balance: ₦${String.format(Locale.US, "%,.2f", availableBalance)}",
+                                                            "Available balance: ₦${String.format(Locale.US, "%,.2f", availableBalance)} • Fee: ₦10 (≤₦5k) / ₦25 (>₦5k)",
                                                             color = Color.White.copy(alpha = 0.55f)
                                                         )
                                                     }
@@ -796,6 +813,16 @@ fun TransferScreen(
                                                 onSelectPreset = { preset -> amountText = preset.toString() }
                                             )
 
+                                            if (parsedAmount >= 100.0) {
+                                                LiveFeeBreakdownCard(
+                                                    amountNgn = parsedAmount,
+                                                    feeNgn = bankTransferFee,
+                                                    totalDebitNgn = totalBankDebit,
+                                                    isFree = false,
+                                                    modifier = Modifier.testTag("bank_fee_breakdown_card")
+                                                )
+                                            }
+
                                             OutlinedTextField(
                                                 value = narrationText,
                                                 onValueChange = { if (it.length <= 80) narrationText = it },
@@ -816,7 +843,7 @@ fun TransferScreen(
                                             val canProceedBank = verifiedBankAccount != null &&
                                                 selectedBank != null &&
                                                 parsedAmount >= 100.0 &&
-                                                parsedAmount <= availableBalance
+                                                totalBankDebit <= availableBalance
 
                                             Button(
                                                 onClick = {
@@ -889,6 +916,7 @@ fun TransferScreen(
                 biometricTitle = "Authorize RimontPay Transfer",
                 destinationLabel = if (verifiedP2pRecipient.formattedTag != null) "RimontPay Tag" else "Channel",
                 accountLabel = "RimontPay Account",
+                feeNgn = 0.0,
                 feeLabel = "₦0.00 (Free)",
                 onBiometricAuthorized = {
                     showConfirmationSheet = false
@@ -913,6 +941,8 @@ fun TransferScreen(
                 amountNgn = parsedAmount,
                 narration = narrationText.trim(),
                 fingerprintTransferEnabled = fingerprintTransferEnabled,
+                feeNgn = bankTransferFee,
+                feeLabel = "₦${String.format(Locale.US, "%,.2f", bankTransferFee)}",
                 onBiometricAuthorized = {
                     showConfirmationSheet = false
                     executeAuthorizedTransfer(pinOrBiometricVerified = true)
@@ -960,9 +990,10 @@ fun TransferScreen(
         } else {
             verifiedBankAccount?.accountName.orEmpty().ifBlank { accountNumber }
         }
+        val pinPromptAmount = if (activeTab == TransferTabMode.TO_BANK_ACCOUNT) totalBankDebit else parsedAmount
         VerifyTransactionPinSheet(
             viewModel = viewModel,
-            amountNgn = parsedAmount,
+            amountNgn = pinPromptAmount,
             recipientLabel = recipientDisplay,
             onPinVerified = {
                 showPinDialog = false
@@ -975,6 +1006,77 @@ fun TransferScreen(
             },
             onDismiss = { showPinDialog = false }
         )
+    }
+}
+
+@Composable
+private fun LiveFeeBreakdownCard(
+    amountNgn: Double,
+    feeNgn: Double,
+    totalDebitNgn: Double,
+    isFree: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = GlassySlate,
+        border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.28f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Transfer Amount",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.65f)
+                )
+                Text(
+                    text = "₦${String.format(Locale.US, "%,.2f", amountNgn)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Transfer Fee",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Color.White.copy(alpha = 0.65f)
+                )
+                Text(
+                    text = if (isFree) "₦0.00 (Free)" else "₦${String.format(Locale.US, "%,.2f", feeNgn)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (isFree) NeonEmerald else NeonCyan
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Total Debit (Amount + Fee)",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+                Text(
+                    text = "₦${String.format(Locale.US, "%,.2f", totalDebitNgn)}",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.ExtraBold,
+                    color = NeonEmerald
+                )
+            }
+        }
     }
 }
 

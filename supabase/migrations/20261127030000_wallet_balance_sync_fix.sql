@@ -1,8 +1,7 @@
--- RimontPay SQL Script: Wallet Balance Synchronization & Starting Test Balance Fix
--- Run this script in your Supabase SQL Editor to ensure wallet_accounts rows are initialized with ₦200.00 starting balance
--- and transfer_p2p_instant accurately processes NGN Naira transfers.
+-- RimontPay SQL Script: Wallet Balance Synchronization Fix (Zero Fake Seeding)
+-- Ensures wallet_accounts rows initialize at ₦0.00 for new accounts while preserving all existing balances.
 
--- 1. Update ensure_my_rimont_identity to initialize or top up NGN wallet with at least ₦200.00 starting balance
+-- 1. Update ensure_my_rimont_identity to initialize missing NGN wallet at ₦0.00 without modifying existing balances
 CREATE OR REPLACE FUNCTION public.ensure_my_rimont_identity()
 RETURNS JSONB
 LANGUAGE plpgsql
@@ -16,7 +15,6 @@ DECLARE
     v_auth_phone TEXT;
     v_auth_name TEXT;
     v_meta_acc TEXT;
-    v_existing_bal NUMERIC(18, 2);
 BEGIN
     IF v_uid IS NULL THEN
         RAISE EXCEPTION 'AUTHENTICATION_REQUIRED';
@@ -62,25 +60,10 @@ BEGIN
     WHERE user_id = v_uid
       AND (rimont_account_number IS NULL OR email IS NULL OR NULLIF(phone_number, '') IS NULL OR NULLIF(full_name, '') IS NULL);
 
-    -- Ensure wallet exists with at least 200.00 starting balance for testing
-    SELECT available_balance INTO v_existing_bal
-    FROM public.wallet_accounts
-    WHERE user_id = v_uid AND currency = 'NGN';
-
-    IF v_existing_bal IS NULL THEN
-        INSERT INTO public.wallet_accounts (user_id, currency, status, available_balance, settled_balance)
-        VALUES (v_uid, 'NGN', 'ACTIVE', 200.00, 200.00)
-        ON CONFLICT (user_id) DO UPDATE
-        SET available_balance = GREATEST(wallet_accounts.available_balance, 200.00),
-            settled_balance = GREATEST(wallet_accounts.settled_balance, 200.00),
-            updated_at = NOW();
-    ELSIF v_existing_bal = 0.00 THEN
-        UPDATE public.wallet_accounts
-        SET available_balance = 200.00,
-            settled_balance = 200.00,
-            updated_at = NOW()
-        WHERE user_id = v_uid AND currency = 'NGN';
-    END IF;
+    -- Initialize NGN wallet at 0.00 only when absent; preserve true balance if already present
+    INSERT INTO public.wallet_accounts (user_id, currency, status, available_balance, settled_balance)
+    VALUES (v_uid, 'NGN', 'ACTIVE', 0.00, 0.00)
+    ON CONFLICT (user_id) DO NOTHING;
 
     SELECT * INTO v_profile FROM public.profiles WHERE user_id = v_uid;
 
@@ -95,7 +78,7 @@ BEGIN
 END;
 $$;
 
--- 2. Update _trg_auth_users_ensure_profile trigger to initialize wallet with 200.00
+-- 2. Update _trg_auth_users_ensure_profile trigger to initialize new wallets at 0.00 NGN
 CREATE OR REPLACE FUNCTION public._trg_auth_users_ensure_profile()
 RETURNS TRIGGER
 LANGUAGE plpgsql
@@ -149,21 +132,11 @@ BEGIN
         updated_at = NOW();
 
     INSERT INTO public.wallet_accounts (user_id, currency, status, available_balance, settled_balance)
-    VALUES (NEW.id, 'NGN', 'ACTIVE', 200.00, 200.00)
-    ON CONFLICT (user_id) DO UPDATE
-    SET available_balance = GREATEST(wallet_accounts.available_balance, 200.00),
-        settled_balance = GREATEST(wallet_accounts.settled_balance, 200.00),
-        updated_at = NOW();
+    VALUES (NEW.id, 'NGN', 'ACTIVE', 0.00, 0.00)
+    ON CONFLICT (user_id) DO NOTHING;
 
     RETURN NEW;
 END;
 $$;
-
--- 3. Backfill/Sync any existing user wallets with 0 balance to have at least 200.00 for testing
-UPDATE public.wallet_accounts
-SET available_balance = 200.00,
-    settled_balance = 200.00,
-    updated_at = NOW()
-WHERE currency = 'NGN' AND available_balance <= 0.00;
 
 GRANT EXECUTE ON FUNCTION public.ensure_my_rimont_identity() TO authenticated;

@@ -80,6 +80,8 @@ class RimontViewModel @JvmOverloads constructor(
     private val pinMutationMutex = Mutex()
     private var pendingP2pTransferSignature: String? = null
     private var pendingP2pIdempotencyKey: String? = null
+    private var pendingBankTransferSignature: String? = null
+    private var pendingBankIdempotencyKey: String? = null
 
     // Volatile StateFlow for user authentication session lifecycle
     private val _authState = MutableStateFlow<AuthState>(AuthState.Unauthenticated)
@@ -2438,7 +2440,8 @@ class RimontViewModel @JvmOverloads constructor(
         bankName: String,
         accountNumber: String,
         accountName: String,
-        narration: String? = null
+        narration: String? = null,
+        pinOrBiometricVerified: Boolean = true
     ) {
         if (!bankWithdrawalMutex.tryLock()) {
             Log.w("RimontViewModel", "Bank withdrawal in progress; duplicate submission rejected.")
@@ -2465,6 +2468,7 @@ class RimontViewModel @JvmOverloads constructor(
                 val cleanBankName = bankName.trim()
                 val cleanAccountNumber = accountNumber.trim()
                 val cleanAccountName = accountName.trim()
+                val cleanNarration = narration?.trim()?.takeIf { it.isNotBlank() }
 
                 if (cleanBankCode.isBlank() || cleanBankName.isBlank()) {
                     _bankWithdrawalState.value = BankWithdrawalState.Error(
@@ -2484,6 +2488,22 @@ class RimontViewModel @JvmOverloads constructor(
                     )
                     return@launch
                 }
+                if (!pinOrBiometricVerified) {
+                    _bankWithdrawalState.value = BankWithdrawalState.Error(
+                        "Transfer authorization via Fingerprint or 4-digit PIN is required."
+                    )
+                    return@launch
+                }
+
+                val signature = "$cleanBankCode|$cleanAccountNumber|$amountNgn|${cleanNarration.orEmpty()}"
+                val idempotencyKey = if (pendingBankTransferSignature == signature && pendingBankIdempotencyKey != null) {
+                    pendingBankIdempotencyKey!!
+                } else {
+                    "bank-${UUID.randomUUID()}".also { newKey ->
+                        pendingBankTransferSignature = signature
+                        pendingBankIdempotencyKey = newKey
+                    }
+                }
 
                 _bankWithdrawalState.value = BankWithdrawalState.Processing
                 val result = supabaseLedgerRepository.withdrawToBank(
@@ -2492,15 +2512,19 @@ class RimontViewModel @JvmOverloads constructor(
                     bankName = cleanBankName,
                     accountNumber = cleanAccountNumber,
                     accountName = cleanAccountName,
-                    narration = narration
+                    narration = cleanNarration,
+                    idempotencyKey = idempotencyKey,
+                    pinOrBiometricVerified = true
                 )
 
                 result.fold(
                     onSuccess = { response ->
+                        pendingBankTransferSignature = null
+                        pendingBankIdempotencyKey = null
                         try {
                             supabaseLedgerRepository.updateLocalWalletBalance(
                                 userId = session.userId,
-                                newBalance = response.newSettledBalance
+                                newBalance = response.resolvedBalance
                             )
                         } catch (e: Exception) {
                             Log.w("RimontViewModel", "Local balance update warning: ${e.message}")
@@ -2514,19 +2538,29 @@ class RimontViewModel @JvmOverloads constructor(
                             )
                         }
 
-                        val summary = "$cleanAccountName • $cleanBankName ($cleanAccountNumber) • ₦${String.format(java.util.Locale.US, "%,.2f", amountNgn)}"
+                        val effectiveFee = if (response.feeCharged > 0.0) {
+                            response.feeCharged
+                        } else {
+                            P2pIdentifierUtils.calculateBankTransferFee(amountNgn)
+                        }
+                        val summary = "$cleanAccountName • $cleanBankName ($cleanAccountNumber) • ₦${String.format(java.util.Locale.US, "%,.2f", amountNgn)} (Fee: ₦${String.format(java.util.Locale.US, "%,.2f", effectiveFee)})"
                         _bankWithdrawalState.value = BankWithdrawalState.Success(
-                            response = response,
+                            response = response.copy(feeCharged = effectiveFee),
                             recipientSummary = summary
                         )
                     },
                     onFailure = { error ->
+                        pendingBankTransferSignature = null
+                        pendingBankIdempotencyKey = null
+                        supabaseLedgerRepository.syncAccountFromCloud(session)
                         _bankWithdrawalState.value = BankWithdrawalState.Error(
                             error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName
                         )
                     }
                 )
             } catch (e: Exception) {
+                pendingBankTransferSignature = null
+                pendingBankIdempotencyKey = null
                 Log.e("RimontViewModel", "Unexpected exception during initiateBankWithdrawal", e)
                 _bankWithdrawalState.value = BankWithdrawalState.Error(
                     e.message?.takeIf { it.isNotBlank() } ?: e::class.java.simpleName

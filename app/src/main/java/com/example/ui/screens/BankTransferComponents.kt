@@ -741,14 +741,26 @@ fun TransferConfirmationBottomSheet(
     biometricTitle: String = "Authorize Bank Transfer",
     destinationLabel: String = "Bank",
     accountLabel: String = "Account Number",
-    feeLabel: String = "₦0.00"
+    feeNgn: Double = 0.0,
+    feeLabel: String = ""
 ) {
     val context = LocalContext.current
     val activity = remember(context) { context.findActivity() }
     val fragmentActivity = activity as? FragmentActivity
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val totalDebitNgn = remember(amountNgn, feeNgn) { amountNgn + feeNgn }
     val formattedAmount = remember(amountNgn) {
         "₦${String.format(Locale.US, "%,.2f", amountNgn)}"
+    }
+    val formattedFee = remember(feeNgn, feeLabel) {
+        when {
+            feeLabel.isNotBlank() -> feeLabel
+            feeNgn <= 0.0 -> "₦0.00 (Free)"
+            else -> "₦${String.format(Locale.US, "%,.2f", feeNgn)}"
+        }
+    }
+    val formattedTotalDebit = remember(totalDebitNgn) {
+        "₦${String.format(Locale.US, "%,.2f", totalDebitNgn)}"
     }
     val canUseStrongBiometric = remember(context, fragmentActivity) {
         fragmentActivity != null && BiometricHelper.isStrongBiometricAvailable(context)
@@ -759,10 +771,11 @@ fun TransferConfirmationBottomSheet(
     fun launchFingerprintPrompt() {
         val host = fragmentActivity ?: return
         biometricStatusMessage = null
+        val promptAmount = if (feeNgn > 0.0) "$formattedTotalDebit ($formattedAmount + $formattedFee fee)" else formattedAmount
         BiometricHelper.showStrongBiometricPrompt(
             activity = host,
             title = biometricTitle,
-            subtitle = "Confirm $formattedAmount transfer to $recipientName",
+            subtitle = "Confirm $promptAmount transfer to $recipientName",
             negativeButtonText = "Use 4-Digit PIN Instead",
             onSuccess = {
                 biometricStatusMessage = null
@@ -818,6 +831,14 @@ fun TransferConfirmationBottomSheet(
                 fontWeight = FontWeight.ExtraBold,
                 color = NeonEmerald
             )
+            if (feeNgn > 0.0) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Total Debit: $formattedTotalDebit ($formattedAmount + $formattedFee fee)",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = NeonCyan
+                )
+            }
 
             Spacer(modifier = Modifier.height(18.dp))
 
@@ -839,8 +860,13 @@ fun TransferConfirmationBottomSheet(
                         ConfirmationDetailRow(label = "Narration", value = narration)
                     }
                     HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
-                    ConfirmationDetailRow(label = "Transfer Fee", value = feeLabel)
-                    ConfirmationDetailRow(label = "Total Debit", value = formattedAmount, highlight = true)
+                    ConfirmationDetailRow(label = "Transfer Amount", value = formattedAmount)
+                    ConfirmationDetailRow(label = "Transfer Fee", value = formattedFee)
+                    ConfirmationDetailRow(
+                        label = "Total Debit",
+                        value = formattedTotalDebit,
+                        highlight = true
+                    )
                 }
             }
 

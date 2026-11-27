@@ -136,4 +136,14 @@ class P2pInstantTransferUnitTest {
         assertTrue(text.contains("RP-P2P-ABCD1234EFGH"))
         assertTrue(text.contains("Chidi Okafor"))
     }
+
+    @Test
+    fun calculateBankTransferFee_matchesAuthoritativeSchedule() {
+        assertEquals(0.0, P2pIdentifierUtils.calculateBankTransferFee(0.0), 0.001)
+        assertEquals(0.0, P2pIdentifierUtils.calculateBankTransferFee(50.0), 0.001)
+        assertEquals(10.0, P2pIdentifierUtils.calculateBankTransferFee(100.0), 0.001)
+        assertEquals(10.0, P2pIdentifierUtils.calculateBankTransferFee(5000.0), 0.001)
+        assertEquals(25.0, P2pIdentifierUtils.calculateBankTransferFee(5000.01), 0.001)
+        assertEquals(25.0, P2pIdentifierUtils.calculateBankTransferFee(25000.0), 0.001)
+    }
 }
