@@ -2331,6 +2331,10 @@ class RimontViewModel @JvmOverloads constructor(
 
     private fun loadCachedBanksOrFallback(): List<NigerianBankOption> {
         return try {
+            val cacheVersion = bankDirectoryPrefs.getInt("cached_banks_version", 0)
+            if (cacheVersion != BANK_DIRECTORY_CACHE_VERSION) {
+                return NIGERIAN_CBN_BANKS
+            }
             val raw = bankDirectoryPrefs.getString("cached_banks_json", null)
             if (!raw.isNullOrBlank()) {
                 val decoded = kotlinx.serialization.json.Json {
@@ -2344,7 +2348,7 @@ class RimontViewModel @JvmOverloads constructor(
         }
     }
 
-    private fun cacheBanks(banks: List<NigerianBankOption>) {
+    private fun cacheBanks(banks: List<NigerianBankOption>, fromRemote: Boolean = true) {
         if (banks.isEmpty()) return
         try {
             val encoded = kotlinx.serialization.json.Json {
@@ -2356,6 +2360,8 @@ class RimontViewModel @JvmOverloads constructor(
             bankDirectoryPrefs.edit()
                 .putString("cached_banks_json", encoded)
                 .putLong("cached_banks_ts", System.currentTimeMillis())
+                .putInt("cached_banks_version", BANK_DIRECTORY_CACHE_VERSION)
+                .putBoolean("cached_banks_from_remote", fromRemote)
                 .apply()
         } catch (_: Exception) {
         }
@@ -2368,8 +2374,23 @@ class RimontViewModel @JvmOverloads constructor(
         } catch (_: Exception) {
             0L
         }
+        val cacheVersion = try {
+            bankDirectoryPrefs.getInt("cached_banks_version", 0)
+        } catch (_: Exception) {
+            0
+        }
+        val fromRemote = try {
+            bankDirectoryPrefs.getBoolean("cached_banks_from_remote", false)
+        } catch (_: Exception) {
+            false
+        }
         val cacheFresh = (System.currentTimeMillis() - lastFetch) < 12 * 60 * 60 * 1000L
-        if (!forceRefresh && cacheFresh && _nigerianBanks.value.size > NIGERIAN_CBN_BANKS.size) {
+        if (!forceRefresh &&
+            cacheFresh &&
+            fromRemote &&
+            cacheVersion == BANK_DIRECTORY_CACHE_VERSION &&
+            _nigerianBanks.value.isNotEmpty()
+        ) {
             return
         }
         if (fetchBanksJob?.isActive == true && !forceRefresh) return
@@ -2382,7 +2403,7 @@ class RimontViewModel @JvmOverloads constructor(
                     .onSuccess { remoteBanks ->
                         if (remoteBanks.isNotEmpty()) {
                             _nigerianBanks.value = remoteBanks
-                            cacheBanks(remoteBanks)
+                            cacheBanks(remoteBanks, fromRemote = true)
                         }
                     }
                     .onFailure { err ->
@@ -2392,6 +2413,10 @@ class RimontViewModel @JvmOverloads constructor(
                 _isLoadingBanks.value = false
             }
         }
+    }
+
+    private companion object {
+        private const val BANK_DIRECTORY_CACHE_VERSION = 2
     }
 
     fun resetBankNameResolution() {

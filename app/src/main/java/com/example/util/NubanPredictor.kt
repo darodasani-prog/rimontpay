@@ -21,9 +21,12 @@ object NubanPredictor {
     val NUBAN_WEIGHTS_15 = intArrayOf(3, 7, 3, 3, 7, 3, 3, 7, 3, 3, 7, 3, 3, 7, 3)
 
     private val POPULAR_BANK_CODES_ORDER = listOf(
-        "999992", // OPay
-        "999991", // PalmPay
+        "100004", // OPay (Paycom - Flutterwave)
+        "999992", // OPay (CBN/NIP)
+        "100033", // PalmPay (Flutterwave)
+        "999991", // PalmPay (CBN/NIP)
         "50515",  // Moniepoint MFB
+        "090405", // Moniepoint MFB (alt NIP code)
         "50211",  // Kuda Bank
         "090267", // Kuda MFB (alt code)
         "058",    // GTBank
@@ -45,12 +48,29 @@ object NubanPredictor {
         "090110", // VFD MFB
         "565",    // Carbon
         "50171",  // FairMoney MFB
+        "090551", // FairMoney MFB (alt NIP code)
         "120003", // MTN MoMo PSB
         "120001"  // 9PSB
     )
 
+    private val ALTERNATE_NUBAN_CODES: Map<String, List<String>> = mapOf(
+        "100004" to listOf("999992"),
+        "999992" to listOf("100004"),
+        "100033" to listOf("999991"),
+        "999991" to listOf("100033"),
+        "50515" to listOf("090405"),
+        "090405" to listOf("50515"),
+        "50211" to listOf("090267"),
+        "090267" to listOf("50211"),
+        "50126" to listOf("100002"),
+        "100002" to listOf("50126"),
+        "50171" to listOf("090551"),
+        "090551" to listOf("50171")
+    )
+
     private val POPULAR_KEYWORDS_ORDER = listOf(
         "opay",
+        "paycom",
         "palmpay",
         "moniepoint",
         "kuda",
@@ -102,6 +122,13 @@ object NubanPredictor {
         return computedCheckDigit == expectedCheckDigit
     }
 
+    fun isValidNubanWithAliases(accountNumber: String, bankCode: String): Boolean {
+        val cleanCode = bankCode.trim()
+        if (isValidNuban(accountNumber, cleanCode)) return true
+        val alternates = ALTERNATE_NUBAN_CODES[cleanCode].orEmpty()
+        return alternates.any { altCode -> isValidNuban(accountNumber, altCode) }
+    }
+
     fun popularityScore(bank: NigerianBankOption): Int {
         val codeIdx = POPULAR_BANK_CODES_ORDER.indexOf(bank.code.trim())
         if (codeIdx >= 0) return codeIdx
@@ -125,7 +152,7 @@ object NubanPredictor {
 
         val uniqueBanks = availableBanks.distinctBy { it.code.trim() }
         val matches = uniqueBanks
-            .filter { isValidNuban(cleanAccount, it.code) }
+            .filter { isValidNubanWithAliases(cleanAccount, it.code) }
             .sortedWith(
                 compareBy<NigerianBankOption> { popularityScore(it) }
                     .thenBy { it.name.lowercase() }
@@ -143,8 +170,9 @@ object NubanPredictor {
         if (isPhoneDerivedWallet) {
             val walletFintechs = uniqueBanks.filter { bank ->
                 val lower = bank.name.lowercase()
-                bank.code == "999992" || bank.code == "999991" ||
-                    lower.contains("opay") || lower.contains("palmpay")
+                bank.code == "100004" || bank.code == "100033" ||
+                    bank.code == "999992" || bank.code == "999991" ||
+                    lower.contains("opay") || lower.contains("paycom") || lower.contains("palmpay")
             }.sortedBy { popularityScore(it) }
 
             walletFintechs.reversed().forEach { fintech ->

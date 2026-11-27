@@ -250,8 +250,8 @@ data class BankAccountResolveResponse(
 )
 
 val NIGERIAN_CBN_BANKS = listOf(
-    NigerianBankOption("999992", "OPay"),
-    NigerianBankOption("999991", "PalmPay"),
+    NigerianBankOption("100004", "OPay (Paycom)"),
+    NigerianBankOption("100033", "PalmPay"),
     NigerianBankOption("50515", "Moniepoint MFB"),
     NigerianBankOption("50211", "Kuda Bank"),
     NigerianBankOption("058", "GTBank"),

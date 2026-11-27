@@ -149,6 +149,27 @@ fun TransferScreen(
         viewModel.loadNigerianBanks()
     }
 
+    // Reconcile selectedBank when live Flutterwave bank directory finishes loading
+    LaunchedEffect(nigerianBanks) {
+        val current = selectedBank ?: return@LaunchedEffect
+        if (nigerianBanks.none { it.code == current.code }) {
+            val cleanCurrentName = current.name.lowercase()
+                .replace("(paycom)", "")
+                .replace("(alat)", "")
+                .trim()
+            val matchedLive = nigerianBanks.firstOrNull { bank ->
+                val lower = bank.name.lowercase()
+                lower == cleanCurrentName ||
+                    (cleanCurrentName.contains("opay") && (lower.contains("opay") || lower.contains("paycom"))) ||
+                    (cleanCurrentName.contains("palmpay") && lower.contains("palmpay")) ||
+                    (cleanCurrentName.contains("moniepoint") && lower.contains("moniepoint"))
+            }
+            if (matchedLive != null) {
+                selectedBank = matchedLive
+            }
+        }
+    }
+
     // Real-time CBN NUBAN check-digit recommendations when 10 digits are entered
     val recommendedBanks = remember(accountNumber, nigerianBanks) {
         NubanPredictor.predictMatchingBanks(accountNumber, nigerianBanks, maxResults = 6)

@@ -59,9 +59,34 @@ class NubanPredictorUnitTest {
         val codes = NIGERIAN_CBN_BANKS.map { it.code }
         assertEquals(codes.size, codes.distinct().size)
 
-        val requiredCodes = listOf("999992", "999991", "50515", "50211", "058", "044", "033", "057", "011")
+        val requiredCodes = listOf("100004", "100033", "50515", "50211", "058", "044", "033", "057", "011")
         requiredCodes.forEach { code ->
             assertTrue("Missing bank code $code", codes.contains(code))
         }
+    }
+
+    @Test
+    fun predictMatchingBanks_supportsPhoneWalletsAndCbnFlutterwaveAliases() {
+        val phoneDerivedWallet = "8031234567"
+        val walletMatches = NubanPredictor.predictMatchingBanks(
+            accountNumber = phoneDerivedWallet,
+            availableBanks = NIGERIAN_CBN_BANKS,
+            maxResults = 6
+        )
+        assertTrue(walletMatches.any { it.code == "100004" })
+        assertTrue(walletMatches.any { it.code == "100033" })
+
+        val firstNine = "204060801"
+        val seed = "090405$firstNine"
+        val weights = NubanPredictor.NUBAN_WEIGHTS_15
+        var sum = 0
+        for (i in weights.indices) {
+            sum += seed[i].digitToInt() * weights[i]
+        }
+        val checkDigit = (10 - (sum % 10)) % 10
+        val moniepointNipAccount = "$firstNine$checkDigit"
+
+        assertTrue(NubanPredictor.isValidNubanWithAliases(moniepointNipAccount, "50515"))
+        assertTrue(NubanPredictor.isValidNubanWithAliases(moniepointNipAccount, "090405"))
     }
 }
