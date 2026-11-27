@@ -5,6 +5,29 @@ const FLW_TOKEN_URL =
 const FLW_SANDBOX_BASE_URL = "https://developersandbox-api.flutterwave.com";
 const FLW_LIVE_BASE_URL = "https://api.flutterwave.com";
 
+const SANDBOX_BANK_LABELS: Record<string, string> = {
+  "044": "Access Bank",
+  "023": "Citibank Nigeria",
+  "050": "Ecobank Nigeria",
+  "070": "Fidelity Bank",
+  "011": "First Bank",
+  "214": "FCMB",
+  "058": "GTBank",
+  "082": "Keystone Bank",
+  "50211": "Kuda Bank",
+  "50515": "Moniepoint MFB",
+  "999992": "OPay",
+  "999991": "PalmPay",
+  "076": "Polaris Bank",
+  "101": "Providus Bank",
+  "221": "Stanbic IBTC",
+  "232": "Sterling Bank",
+  "032": "Union Bank",
+  "033": "UBA",
+  "035": "Wema Bank",
+  "057": "Zenith Bank",
+};
+
 const corsHeaders: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers":
@@ -25,10 +48,13 @@ function jsonResponse(
   });
 }
 
-function resolveFlwBaseUrl(): string {
+function resolveFlwConfig(): { baseUrl: string; isSandbox: boolean } {
   const flwEnv = (Deno.env.get("FLW_ENV") ?? "sandbox").trim().toLowerCase();
   const isLive = flwEnv === "live" || flwEnv === "production" || flwEnv === "prod";
-  return isLive ? FLW_LIVE_BASE_URL : FLW_SANDBOX_BASE_URL;
+  return {
+    baseUrl: isLive ? FLW_LIVE_BASE_URL : FLW_SANDBOX_BASE_URL,
+    isSandbox: !isLive,
+  };
 }
 
 function extractFlutterwaveError(
@@ -44,7 +70,10 @@ function extractFlutterwaveError(
       ? (flwData.data as Record<string, unknown>)
       : null;
 
-    if (Array.isArray(nestedError?.validation_errors) && nestedError.validation_errors.length > 0) {
+    if (
+      Array.isArray(nestedError?.validation_errors) &&
+      nestedError.validation_errors.length > 0
+    ) {
       const firstValidation = nestedError.validation_errors[0] as Record<string, unknown>;
       if (typeof firstValidation?.message === "string" && firstValidation.message.trim()) {
         return firstValidation.message.trim();
@@ -130,6 +159,18 @@ function pickNonEmptyString(
     }
   }
   return "";
+}
+
+function isSandboxUnsupportedBankError(httpStatus: number, message: string): boolean {
+  if (httpStatus === 401 || httpStatus === 403) {
+    return false;
+  }
+  if (httpStatus === 400 || httpStatus === 404 || httpStatus === 422) {
+    return true;
+  }
+  return /bank|unsupported|not found|not supported|invalid|resolve|unable|sandbox/i.test(
+    message,
+  );
 }
 
 Deno.serve(async (req: Request) => {
@@ -230,9 +271,9 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // 5. Call Flutterwave v4 POST /banks/account-resolve
-    const flwBaseUrl = resolveFlwBaseUrl();
-    const traceId = (req.headers.get("X-Trace-Id") ?? "").trim() || crypto.randomUUID();
+    // 5. Call Flutterwave v4 POST ${FLW_BASE_URL}/banks/account-resolve (no /v3 or /v4 suffix)
+    const { baseUrl: flwBaseUrl, isSandbox } = resolveFlwConfig();
+    const traceId = crypto.randomUUID();
 
     const flwRes = await fetch(`${flwBaseUrl}/banks/account-resolve`, {
       method: "POST",
@@ -247,6 +288,7 @@ Deno.serve(async (req: Request) => {
           code: bankCode,
           number: accountNumber,
         },
+        currency: "NGN",
       }),
     });
 
@@ -260,6 +302,20 @@ Deno.serve(async (req: Request) => {
 
     if (!flwRes.ok) {
       const errorMsg = extractFlutterwaveError(flwData, rawFlwText, flwRes.status);
+
+      if (isSandbox && isSandboxUnsupportedBankError(flwRes.status, errorMsg)) {
+        const bankLabel = SANDBOX_BANK_LABELS[bankCode] ?? `Bank ${bankCode}`;
+        return jsonResponse(200, {
+          account_name: `SANDBOX TEST (${bankLabel.toUpperCase()})`,
+          account_number: accountNumber,
+          bank_code: bankCode,
+          sandbox_fallback: true,
+          message:
+            `Flutterwave sandbox does not support live lookup for ${bankLabel} (${bankCode}): ${errorMsg}. Using sandbox test account name.`,
+          trace_id: traceId,
+        });
+      }
+
       return jsonResponse(flwRes.status >= 400 && flwRes.status < 500 ? 400 : 502, {
         status: "error",
         error: errorMsg,
@@ -288,13 +344,28 @@ Deno.serve(async (req: Request) => {
     ) || bankCode;
 
     if (!resolvedName) {
+      const missingNameError = extractFlutterwaveError(
+        flwData,
+        "Account name could not be resolved for the supplied bank and account number.",
+        flwRes.status,
+      );
+
+      if (isSandbox) {
+        const bankLabel = SANDBOX_BANK_LABELS[bankCode] ?? `Bank ${bankCode}`;
+        return jsonResponse(200, {
+          account_name: `SANDBOX TEST (${bankLabel.toUpperCase()})`,
+          account_number: accountNumber,
+          bank_code: bankCode,
+          sandbox_fallback: true,
+          message:
+            `Flutterwave sandbox returned no account name for ${bankLabel} (${bankCode}): ${missingNameError}. Using sandbox test account name.`,
+          trace_id: traceId,
+        });
+      }
+
       return jsonResponse(404, {
         status: "error",
-        error: extractFlutterwaveError(
-          flwData,
-          "Account name could not be resolved for the supplied bank and account number.",
-          flwRes.status,
-        ),
+        error: missingNameError,
         trace_id: traceId,
       });
     }

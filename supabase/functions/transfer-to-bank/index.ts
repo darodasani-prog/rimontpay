@@ -34,6 +34,17 @@ function jsonResponse(
   });
 }
 
+const FLW_TOKEN_URL =
+  "https://idp.flutterwave.com/realms/flutterwave/protocol/openid-connect/token";
+const FLW_SANDBOX_BASE_URL = "https://developersandbox-api.flutterwave.com";
+const FLW_LIVE_BASE_URL = "https://api.flutterwave.com";
+
+function resolveFlwV4BaseUrl(): string {
+  const flwEnv = (Deno.env.get("FLW_ENV") ?? "sandbox").trim().toLowerCase();
+  const isLive = flwEnv === "live" || flwEnv === "production" || flwEnv === "prod";
+  return isLive ? FLW_LIVE_BASE_URL : FLW_SANDBOX_BASE_URL;
+}
+
 function extractFlutterwaveError(flwData: Record<string, unknown> | null, rawText: string, httpStatus: number): string {
   if (flwData) {
     const nestedError = flwData.error && typeof flwData.error === "object"
@@ -43,9 +54,20 @@ function extractFlutterwaveError(flwData: Record<string, unknown> | null, rawTex
       ? (flwData.data as Record<string, unknown>)
       : null;
 
+    if (
+      Array.isArray(nestedError?.validation_errors) &&
+      nestedError.validation_errors.length > 0
+    ) {
+      const firstValidation = nestedError.validation_errors[0] as Record<string, unknown>;
+      if (typeof firstValidation?.message === "string" && firstValidation.message.trim()) {
+        return firstValidation.message.trim();
+      }
+    }
+
     const candidates = [
-      flwData.message,
       nestedError?.message,
+      flwData.error_description,
+      flwData.message,
       typeof flwData.error === "string" ? flwData.error : null,
       nestedData?.complete_message,
       nestedData?.message,
@@ -63,6 +85,48 @@ function extractFlutterwaveError(flwData: Record<string, unknown> | null, rawTex
     return cleanedRaw;
   }
   return `Flutterwave transfer gateway rejected transaction (HTTP ${httpStatus}).`;
+}
+
+async function fetchFlutterwaveV4Token(
+  clientId: string,
+  clientSecret: string,
+): Promise<string> {
+  const formBody = new URLSearchParams({
+    client_id: clientId,
+    client_secret: clientSecret,
+    grant_type: "client_credentials",
+  });
+
+  const tokenRes = await fetch(FLW_TOKEN_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Accept": "application/json",
+    },
+    body: formBody.toString(),
+  });
+
+  const rawTokenText = await tokenRes.text();
+  let tokenJson: Record<string, unknown> | null = null;
+  try {
+    tokenJson = rawTokenText ? (JSON.parse(rawTokenText) as Record<string, unknown>) : null;
+  } catch {
+    tokenJson = null;
+  }
+
+  if (!tokenRes.ok) {
+    throw new Error(
+      `Flutterwave OAuth2 failed: ${extractFlutterwaveError(tokenJson, rawTokenText, tokenRes.status)}`,
+    );
+  }
+
+  const accessToken = typeof tokenJson?.access_token === "string"
+    ? tokenJson.access_token.trim()
+    : "";
+  if (!accessToken) {
+    throw new Error("Flutterwave OAuth2 response did not include an access_token.");
+  }
+  return accessToken;
 }
 
 Deno.serve(async (req: Request) => {
@@ -86,9 +150,12 @@ Deno.serve(async (req: Request) => {
     const supabaseUrl = Deno.env.get("SUPABASE_URL") ?? "";
     const supabaseAnonKey = Deno.env.get("SUPABASE_ANON_KEY") ?? "";
     const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") ?? "";
+    const flwClientId = (Deno.env.get("FLW_CLIENT_ID") ?? "").trim();
+    const flwClientSecret = (Deno.env.get("FLW_CLIENT_SECRET") ?? "").trim();
     const flwSecretKey = (Deno.env.get("FLW_SECRET_KEY") ?? "").trim();
-    const flwBaseUrl = (Deno.env.get("FLW_API_BASE_URL") ?? "https://api.flutterwave.com/v3").replace(/\/+$/, "");
-    const flwTransferUrl = (Deno.env.get("FLW_TRANSFER_URL") ?? `${flwBaseUrl}/transfers`).trim();
+    const useV4 = Boolean(flwClientId && flwClientSecret);
+    const flwV4BaseUrl = resolveFlwV4BaseUrl();
+    const flwV3BaseUrl = "https://api.flutterwave.com/v3";
     const flwCallbackUrl = (Deno.env.get("FLW_TRANSFER_CALLBACK_URL") ?? `${supabaseUrl.replace(/\/+$/, "")}/functions/v1/flutterwave-webhook`).trim();
 
     if (!supabaseUrl || !supabaseServiceKey) {
@@ -170,10 +237,10 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    if (!flwSecretKey) {
+    if (!useV4 && !flwSecretKey) {
       return jsonResponse(req, 503, {
         status: "error",
-        error: "Bank transfer gateway is not configured: FLW_SECRET_KEY secret is missing.",
+        error: "Bank transfer gateway is not configured: FLW_CLIENT_ID / FLW_CLIENT_SECRET (or FLW_SECRET_KEY) is missing.",
       });
     }
 
@@ -377,33 +444,74 @@ Deno.serve(async (req: Request) => {
       newBalance = Number(debitObj.new_available_balance ?? 0);
     }
 
-    // 3. Call Flutterwave Transfers API
+    // 3. Call Flutterwave Transfers API (v4 Direct Transfers preferred; v3 fallback only if v4 OAuth secrets absent)
     let flwSuccess = false;
     let flwTransferId: string | null = null;
     let flwStatus = "PENDING";
     let flwErrorMessage = "";
 
     try {
-      const flwPayload: Record<string, unknown> = {
-        account_bank: bankCode,
-        account_number: accountNumber,
-        amount: amount,
-        currency: "NGN",
-        narration: narration || `RimontPay Transfer to ${accountName}`,
-        reference: reference,
-      };
-      if (flwCallbackUrl.startsWith("https://")) {
-        flwPayload.callback_url = flwCallbackUrl;
-      }
+      let flwRes: Response;
+      if (useV4) {
+        const flwAccessToken = await fetchFlutterwaveV4Token(flwClientId, flwClientSecret);
+        const traceId = crypto.randomUUID();
+        const v4Payload: Record<string, unknown> = {
+          action: "instant",
+          type: "bank",
+          reference,
+          narration: narration || `RimontPay Transfer to ${accountName}`,
+          payment_instruction: {
+            source_currency: "NGN",
+            destination_currency: "NGN",
+            amount: {
+              value: amount,
+              applies_to: "source_currency",
+            },
+            recipient: {
+              bank: {
+                account_number: accountNumber,
+                code: bankCode,
+              },
+            },
+          },
+        };
+        if (flwCallbackUrl.startsWith("https://")) {
+          v4Payload.callback_url = flwCallbackUrl;
+        }
 
-      const flwRes = await fetch(flwTransferUrl, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${flwSecretKey}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(flwPayload),
-      });
+        flwRes = await fetch(`${flwV4BaseUrl}/direct-transfers`, {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${flwAccessToken}`,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "X-Trace-Id": traceId,
+            "X-Idempotency-Key": idempotencyKey,
+          },
+          body: JSON.stringify(v4Payload),
+        });
+      } else {
+        const flwPayload: Record<string, unknown> = {
+          account_bank: bankCode,
+          account_number: accountNumber,
+          amount: amount,
+          currency: "NGN",
+          narration: narration || `RimontPay Transfer to ${accountName}`,
+          reference: reference,
+        };
+        if (flwCallbackUrl.startsWith("https://")) {
+          flwPayload.callback_url = flwCallbackUrl;
+        }
+
+        flwRes = await fetch(`${flwV3BaseUrl}/transfers`, {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${flwSecretKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(flwPayload),
+        });
+      }
 
       const rawFlwText = await flwRes.text();
       let flwData: Record<string, unknown> | null = null;
@@ -420,7 +528,12 @@ Deno.serve(async (req: Request) => {
         ? (flwData.data as Record<string, unknown>)
         : null;
 
-      if (flwRes.ok && (normalizedStatus === "success" || normalizedStatus === "pending")) {
+      if (
+        flwRes.ok &&
+        (normalizedStatus === "success" ||
+          normalizedStatus === "succeeded" ||
+          normalizedStatus === "pending")
+      ) {
         flwSuccess = true;
         flwTransferId = dataObj?.id != null ? String(dataObj.id) : null;
         flwStatus = typeof dataObj?.status === "string" && dataObj.status.trim().length > 0
