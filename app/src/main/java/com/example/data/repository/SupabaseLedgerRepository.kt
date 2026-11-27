@@ -455,66 +455,86 @@ class SupabaseLedgerRepository(
                 ?.removePrefix("@")
                 ?.takeIf { it.isNotBlank() }
 
-            // 2. Fetch authoritative wallet summary via SECURITY DEFINER RPC (with direct RLS fallback)
+            // 2. Fetch authoritative NGN balance strictly from wallet_accounts (same table/column locked by transfer_p2p_instant)
             var summaryReadSucceeded = false
-            val summaries = try {
-                val res = supabaseClient.postgrest
-                    .rpc("get_my_wallet_summary")
-                    .decodeList<WalletSummaryDto>()
+            suspend fun queryDirectWalletAccounts(): WalletSummaryDto? {
+                val rows = supabaseClient.postgrest["wallet_accounts"]
+                    .select(
+                        columns = Columns.list(
+                            "id",
+                            "currency",
+                            "status",
+                            "settled_balance",
+                            "pending_balance",
+                            "available_balance",
+                            "updated_at"
+                        )
+                    ) {
+                        filter {
+                            eq("user_id", verifiedUserId)
+                            eq("currency", "NGN")
+                        }
+                    }
+                    .decodeList<JsonObject>()
                 summaryReadSucceeded = true
-                res
-            } catch (e: Exception) {
-                Log.w("SupabaseLedgerRepo", "Wallet summary RPC warning: ${e.message}")
-                emptyList()
+                return rows.firstOrNull()?.let { obj ->
+                    WalletSummaryDto(
+                        accountId = (obj["id"] as? JsonPrimitive)?.content.orEmpty(),
+                        currency = (obj["currency"] as? JsonPrimitive)?.content ?: "NGN",
+                        status = (obj["status"] as? JsonPrimitive)?.content ?: "ACTIVE",
+                        settledBalance = (obj["settled_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                        pendingBalance = (obj["pending_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                        availableBalance = (obj["available_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
+                        updatedAt = (obj["updated_at"] as? JsonPrimitive)?.content.orEmpty()
+                    )
+                }
             }
 
-            val initialNgnWallet = summaries.firstOrNull { it.currency.equals("NGN", ignoreCase = true) }
-            val resolvedNgnWallet: WalletSummaryDto? = if (initialNgnWallet != null) {
-                initialNgnWallet
-            } else {
-                // Direct RLS SELECT fallback on wallet_accounts (read-only; never mutates server balance)
-                try {
-                    val rows = supabaseClient.postgrest["wallet_accounts"]
-                        .select(
-                            columns = Columns.list(
-                                "id",
-                                "currency",
-                                "status",
-                                "settled_balance",
-                                "pending_balance",
-                                "available_balance",
-                                "updated_at"
-                            )
-                        ) {
-                            filter {
-                                eq("user_id", verifiedUserId)
-                                eq("currency", "NGN")
-                            }
-                        }
-                        .decodeList<JsonObject>()
-                    summaryReadSucceeded = true
-                    rows.firstOrNull()?.let { obj ->
-                        WalletSummaryDto(
-                            accountId = (obj["id"] as? JsonPrimitive)?.content.orEmpty(),
-                            currency = (obj["currency"] as? JsonPrimitive)?.content ?: "NGN",
-                            status = (obj["status"] as? JsonPrimitive)?.content ?: "ACTIVE",
-                            settledBalance = (obj["settled_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
-                            pendingBalance = (obj["pending_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
-                            availableBalance = (obj["available_balance"] as? JsonPrimitive)?.doubleOrNull ?: 0.0,
-                            updatedAt = (obj["updated_at"] as? JsonPrimitive)?.content.orEmpty()
-                        )
+            var resolvedNgnWallet: WalletSummaryDto? = try {
+                queryDirectWalletAccounts()
+            } catch (walletQueryErr: Exception) {
+                Log.w("SupabaseLedgerRepo", "Direct wallet_accounts query warning: ${walletQueryErr.message}")
+                null
+            }
+
+            // Auto-provision an active NGN wallet row via ensure_my_rimont_identity if missing
+            if (resolvedNgnWallet == null) {
+                if (ensuredIdentity == null) {
+                    ensuredIdentity = try {
+                        val rpcRes = supabaseClient.postgrest.rpc("ensure_my_rimont_identity")
+                        decodeListOrSingle<RimontIdentityDto>(rpcRes.data).firstOrNull()
+                    } catch (_: Exception) {
+                        null
                     }
-                } catch (walletQueryErr: Exception) {
-                    Log.w("SupabaseLedgerRepo", "Direct wallet_accounts query warning: ${walletQueryErr.message}")
+                }
+                resolvedNgnWallet = try {
+                    queryDirectWalletAccounts()
+                } catch (retryErr: Exception) {
+                    Log.w("SupabaseLedgerRepo", "Direct wallet_accounts retry warning: ${retryErr.message}")
                     null
                 }
+            }
+
+            // Fallback to get_my_wallet_summary RPC only if direct wallet_accounts SELECT was unavailable
+            if (resolvedNgnWallet == null && !summaryReadSucceeded) {
+                val summaries = try {
+                    val res = supabaseClient.postgrest
+                        .rpc("get_my_wallet_summary")
+                        .decodeList<WalletSummaryDto>()
+                    summaryReadSucceeded = true
+                    res
+                } catch (e: Exception) {
+                    Log.w("SupabaseLedgerRepo", "Wallet summary RPC warning: ${e.message}")
+                    emptyList()
+                }
+                resolvedNgnWallet = summaries.firstOrNull { it.currency.equals("NGN", ignoreCase = true) }
             }
 
             val existingLocalWallet = walletDao.getWalletSnapshot(verifiedUserId)
             val effectiveBalance = when {
                 resolvedNgnWallet != null -> resolvedNgnWallet.availableBalance
-                summaryReadSucceeded -> 0.0 // Authoritative new/empty account starts strictly at 0.00 NGN
-                else -> existingLocalWallet?.balance ?: 0.0
+                summaryReadSucceeded -> 0.0 // Authoritative wallet_accounts returned no funded NGN balance
+                else -> existingLocalWallet?.takeIf { it.isAuthoritative }?.balance ?: 0.0
             }
 
             val authoritativeWallet = (existingLocalWallet ?: Wallet(userId = verifiedUserId)).copy(

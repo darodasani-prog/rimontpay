@@ -77,11 +77,16 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.whenResumed
 import com.example.R
+import com.example.security.BiometricHardwareStatus
 import com.example.security.BiometricHelper
 import com.example.security.PasskeyHelper
 import com.example.security.PasskeyHelper.findActivity
+import com.example.security.findFragmentActivity
 import com.example.security.session.SavedAccountProfile
 import com.example.ui.RimontViewModel
 import com.example.ui.theme.GlassySlate
@@ -108,8 +113,9 @@ fun QuickReLoginScreen(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val activity = remember(context) { context.findActivity() }
-    val fragmentActivity = activity as? FragmentActivity
+    val fragmentActivity = remember(context) { context.findFragmentActivity() }
 
     val isUnlocking by viewModel.isUnlocking.collectAsState()
     val lockScreenError by viewModel.lockScreenError.collectAsState()
@@ -119,9 +125,12 @@ fun QuickReLoginScreen(
     var passwordVisible by remember { mutableStateOf(false) }
     var hasAutoPromptedFingerprint by remember { mutableStateOf(false) }
 
-    val biometricAvailable = remember(context) { BiometricHelper.isStrongBiometricAvailable(context) }
-    val canUseBiometricUnlock = fingerprintLoginEnabled &&
-        biometricAvailable &&
+    val biometricStatus = remember(context) { BiometricHelper.checkBiometricStatus(context) }
+    val canShowBiometricButton = fingerprintLoginEnabled &&
+        biometricStatus != BiometricHardwareStatus.UNSUPPORTED &&
+        viewModel.hasActiveOrRefreshableSession
+    val canAutoPromptBiometric = fingerprintLoginEnabled &&
+        biometricStatus == BiometricHardwareStatus.AVAILABLE &&
         fragmentActivity != null &&
         viewModel.hasActiveOrRefreshableSession
     val accountEmail = savedAccount?.email?.trim().orEmpty()
@@ -136,41 +145,73 @@ fun QuickReLoginScreen(
     }
 
     val triggerBiometricPrompt = {
-        if (fragmentActivity != null && !isUnlocking) {
-            viewModel.clearLockScreenError()
-            BiometricHelper.showStrongBiometricPrompt(
-                activity = fragmentActivity,
-                title = "Unlock RimontPay",
-                subtitle = "Scan your fingerprint to continue as $firstName",
-                negativeButtonText = "Use Password Instead",
-                onSuccess = {
-                    viewModel.unlockWithBiometricSuccess()
-                },
-                onError = { errorCode, errString ->
-                    val isUserCancellation =
-                        errorCode == androidx.biometric.BiometricPrompt.ERROR_USER_CANCELED ||
-                            errorCode == androidx.biometric.BiometricPrompt.ERROR_CANCELED ||
-                            errorCode == androidx.biometric.BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
-                            errString.contains("cancel", ignoreCase = true) ||
-                            errString.contains("negative", ignoreCase = true)
-                    if (!isUserCancellation &&
-                        errorCode != androidx.biometric.BiometricPrompt.ERROR_LOCKOUT &&
-                        errorCode != androidx.biometric.BiometricPrompt.ERROR_LOCKOUT_PERMANENT
-                    ) {
-                        viewModel.unlockWithPasskey { optionsJson ->
-                            PasskeyHelper.signInWithPasskey(context, optionsJson)
-                        }
+        if (!isUnlocking) {
+            val host = fragmentActivity ?: context.findFragmentActivity()
+            if (host == null) {
+                val msg = "Unable to open fingerprint prompt: host screen is not a FragmentActivity (${context::class.java.simpleName})."
+                viewModel.reportLockScreenError(msg)
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            } else {
+                when (BiometricHelper.checkBiometricStatus(context)) {
+                    BiometricHardwareStatus.NONE_ENROLLED -> {
+                        val msg = "No fingerprint enrolled on this device. Enroll one in Android Settings or enter your password."
+                        viewModel.reportLockScreenError(msg)
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                     }
-                },
-                onFailed = { /* BiometricPrompt shows retry feedback automatically */ }
-            )
+                    BiometricHardwareStatus.HARDWARE_UNAVAILABLE -> {
+                        val msg = "Fingerprint sensor is currently unavailable. Please unlock with your password."
+                        viewModel.reportLockScreenError(msg)
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }
+                    BiometricHardwareStatus.UNSUPPORTED -> {
+                        val msg = "Fingerprint authentication is not supported on this device. Please unlock with your password."
+                        viewModel.reportLockScreenError(msg)
+                        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                    }
+                    BiometricHardwareStatus.AVAILABLE -> {
+                        viewModel.clearLockScreenError()
+                        BiometricHelper.showStrongBiometricPrompt(
+                            activity = host,
+                            title = "Unlock RimontPay",
+                            subtitle = "Scan your fingerprint to continue as $firstName",
+                            negativeButtonText = "Use Password Instead",
+                            onSuccess = {
+                                viewModel.unlockWithBiometricSuccess()
+                            },
+                            onError = { errorCode, errString ->
+                                val isUserCancellation =
+                                    errorCode == androidx.biometric.BiometricPrompt.ERROR_USER_CANCELED ||
+                                        errorCode == androidx.biometric.BiometricPrompt.ERROR_CANCELED ||
+                                        errorCode == androidx.biometric.BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                                        errString.contains("cancel", ignoreCase = true) ||
+                                        errString.contains("negative", ignoreCase = true)
+                                if (!isUserCancellation) {
+                                    val readable = errString.toString().ifBlank { "Fingerprint authentication failed." }
+                                    val msg = if (errorCode > 0) "Fingerprint error ($errorCode): $readable" else readable
+                                    viewModel.reportLockScreenError(msg)
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
+                            },
+                            onFailed = {
+                                Toast.makeText(
+                                    context,
+                                    "Fingerprint not recognized. Please try again.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        )
+                    }
+                }
+            }
         }
     }
 
-    LaunchedEffect(canUseBiometricUnlock) {
-        if (canUseBiometricUnlock && !hasAutoPromptedFingerprint) {
+    LaunchedEffect(canAutoPromptBiometric) {
+        if (canAutoPromptBiometric && !hasAutoPromptedFingerprint) {
             hasAutoPromptedFingerprint = true
-            triggerBiometricPrompt()
+            lifecycleOwner.lifecycle.whenResumed {
+                triggerBiometricPrompt()
+            }
         }
     }
 
@@ -498,7 +539,7 @@ fun QuickReLoginScreen(
                 }
 
                 // Fingerprint / BiometricPrompt unlock when active/refreshable session & device biometric exist
-                if (canUseBiometricUnlock) {
+                if (canShowBiometricButton) {
                     OutlinedButton(
                         onClick = triggerBiometricPrompt,
                         enabled = !isUnlocking,
@@ -540,11 +581,11 @@ fun QuickReLoginScreen(
                     shape = RoundedCornerShape(16.dp),
                     border = BorderStroke(
                         1.dp,
-                        if (canUseBiometricUnlock) Color(0xFF2B385C) else NeonEmerald.copy(alpha = 0.7f)
+                        if (canShowBiometricButton) Color(0xFF2B385C) else NeonEmerald.copy(alpha = 0.7f)
                     ),
                     colors = ButtonDefaults.outlinedButtonColors(
-                        containerColor = if (canUseBiometricUnlock) GlassySlate else NeonEmerald.copy(alpha = 0.12f),
-                        contentColor = if (canUseBiometricUnlock) MaterialTheme.colorScheme.onBackground else NeonEmerald
+                        containerColor = if (canShowBiometricButton) GlassySlate else NeonEmerald.copy(alpha = 0.12f),
+                        contentColor = if (canShowBiometricButton) MaterialTheme.colorScheme.onBackground else NeonEmerald
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
@@ -552,7 +593,7 @@ fun QuickReLoginScreen(
                         .testTag("lock_passkey_unlock_button")
                 ) {
                     Icon(
-                        imageVector = if (canUseBiometricUnlock) Icons.Default.Key else Icons.Default.Fingerprint,
+                        imageVector = if (canShowBiometricButton) Icons.Default.Key else Icons.Default.Fingerprint,
                         contentDescription = "Unlock with Passkey",
                         tint = NeonEmerald,
                         modifier = Modifier.size(20.dp)

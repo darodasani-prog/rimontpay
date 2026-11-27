@@ -145,6 +145,7 @@ fun TransferScreen(
     var pendingActionAfterPinCreate by remember { mutableStateOf<TransferTabMode?>(null) }
 
     LaunchedEffect(Unit) {
+        viewModel.refreshAuthoritativeWallet()
         viewModel.loadNigerianBanks()
     }
 

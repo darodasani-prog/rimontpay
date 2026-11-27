@@ -1,5 +1,8 @@
 package com.example
 
+import androidx.biometric.BiometricManager
+import com.example.security.BiometricHardwareStatus
+import com.example.security.BiometricHelper
 import com.example.security.TransactionPinValidator
 import com.example.security.session.UserSecurityPreferences
 import kotlinx.serialization.json.Json
@@ -59,5 +62,62 @@ class TransactionPinAndSecurityUnitTest {
         assertFalse(encoded.contains("rawPin"))
         val decoded = json.decodeFromString(UserSecurityPreferences.serializer(), encoded)
         assertEquals(prefs, decoded)
+    }
+
+    @Test
+    fun `resolveHardwareStatus allows Android 9 Samsung API 28 when FingerprintManagerCompat detects enrolled fingerprints even if BiometricManager returns UNKNOWN or error`() {
+        val unknownStatus = BiometricHelper.resolveHardwareStatus(
+            sdkInt = 28,
+            canAuthenticateWeakResult = BiometricManager.BIOMETRIC_STATUS_UNKNOWN,
+            hasLegacyHardware = true,
+            hasLegacyEnrolled = true,
+            hasFingerprintFeature = true
+        )
+        assertEquals(BiometricHardwareStatus.AVAILABLE, unknownStatus)
+
+        val quirkErrorStatus = BiometricHelper.resolveHardwareStatus(
+            sdkInt = 28,
+            canAuthenticateWeakResult = BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE,
+            hasLegacyHardware = true,
+            hasLegacyEnrolled = true,
+            hasFingerprintFeature = true
+        )
+        assertEquals(BiometricHardwareStatus.AVAILABLE, quirkErrorStatus)
+    }
+
+    @Test
+    fun `resolveHardwareStatus allows Android 9 when status is unknown and FEATURE_FINGERPRINT exists`() {
+        val status = BiometricHelper.resolveHardwareStatus(
+            sdkInt = 28,
+            canAuthenticateWeakResult = BiometricManager.BIOMETRIC_STATUS_UNKNOWN,
+            hasLegacyHardware = false,
+            hasLegacyEnrolled = false,
+            hasFingerprintFeature = true
+        )
+        assertEquals(BiometricHardwareStatus.AVAILABLE, status)
+    }
+
+    @Test
+    fun `resolveHardwareStatus returns NONE_ENROLLED on API 28 when sensor exists without enrolled fingerprints`() {
+        val status = BiometricHelper.resolveHardwareStatus(
+            sdkInt = 28,
+            canAuthenticateWeakResult = BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED,
+            hasLegacyHardware = true,
+            hasLegacyEnrolled = false,
+            hasFingerprintFeature = true
+        )
+        assertEquals(BiometricHardwareStatus.NONE_ENROLLED, status)
+    }
+
+    @Test
+    fun `resolveHardwareStatus returns UNSUPPORTED when no fingerprint hardware is present`() {
+        val status = BiometricHelper.resolveHardwareStatus(
+            sdkInt = 28,
+            canAuthenticateWeakResult = BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE,
+            hasLegacyHardware = false,
+            hasLegacyEnrolled = false,
+            hasFingerprintFeature = false
+        )
+        assertEquals(BiometricHardwareStatus.UNSUPPORTED, status)
     }
 }

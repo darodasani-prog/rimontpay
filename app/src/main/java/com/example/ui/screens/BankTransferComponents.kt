@@ -71,10 +71,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import android.widget.Toast
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.whenResumed
 import com.example.data.repository.NigerianBankOption
+import com.example.security.BiometricHardwareStatus
 import com.example.security.BiometricHelper
-import com.example.security.PasskeyHelper.findActivity
+import com.example.security.findFragmentActivity
 import com.example.ui.BankNameResolutionState
 import com.example.ui.theme.DarkSurface
 import com.example.ui.theme.DarkSurfaceVariant
@@ -745,8 +749,8 @@ fun TransferConfirmationBottomSheet(
     feeLabel: String = ""
 ) {
     val context = LocalContext.current
-    val activity = remember(context) { context.findActivity() }
-    val fragmentActivity = activity as? FragmentActivity
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val fragmentActivity = remember(context) { context.findFragmentActivity() }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val totalDebitNgn = remember(amountNgn, feeNgn) { amountNgn + feeNgn }
     val formattedAmount = remember(amountNgn) {
@@ -762,14 +766,42 @@ fun TransferConfirmationBottomSheet(
     val formattedTotalDebit = remember(totalDebitNgn) {
         "₦${String.format(Locale.US, "%,.2f", totalDebitNgn)}"
     }
-    val canUseStrongBiometric = remember(context, fragmentActivity) {
-        fragmentActivity != null && BiometricHelper.isStrongBiometricAvailable(context)
-    }
-    val useFingerprintFlow = fingerprintTransferEnabled && canUseStrongBiometric
+    val biometricStatus = remember(context) { BiometricHelper.checkBiometricStatus(context) }
+    val showFingerprintFlow = fingerprintTransferEnabled && biometricStatus != BiometricHardwareStatus.UNSUPPORTED
+    val autoLaunchFingerprintFlow = fingerprintTransferEnabled &&
+        biometricStatus == BiometricHardwareStatus.AVAILABLE &&
+        fragmentActivity != null
     var biometricStatusMessage by remember { mutableStateOf<String?>(null) }
 
     fun launchFingerprintPrompt() {
-        val host = fragmentActivity ?: return
+        val host = fragmentActivity ?: context.findFragmentActivity()
+        if (host == null) {
+            val msg = "Unable to open fingerprint prompt: host screen is not a FragmentActivity (${context::class.java.simpleName}). Use your 4-digit PIN instead."
+            biometricStatusMessage = msg
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            return
+        }
+        when (BiometricHelper.checkBiometricStatus(context)) {
+            BiometricHardwareStatus.NONE_ENROLLED -> {
+                val msg = "No fingerprint enrolled on this device. Please use your 4-digit PIN instead."
+                biometricStatusMessage = msg
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                return
+            }
+            BiometricHardwareStatus.HARDWARE_UNAVAILABLE -> {
+                val msg = "Fingerprint sensor is currently unavailable. Please use your 4-digit PIN instead."
+                biometricStatusMessage = msg
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                return
+            }
+            BiometricHardwareStatus.UNSUPPORTED -> {
+                val msg = "Fingerprint authentication is not supported on this device. Use your 4-digit PIN instead."
+                biometricStatusMessage = msg
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                return
+            }
+            BiometricHardwareStatus.AVAILABLE -> Unit
+        }
         biometricStatusMessage = null
         val promptAmount = if (feeNgn > 0.0) "$formattedTotalDebit ($formattedAmount + $formattedFee fee)" else formattedAmount
         BiometricHelper.showStrongBiometricPrompt(
@@ -787,9 +819,12 @@ fun TransferConfirmationBottomSheet(
                 } else if (errorCode != androidx.biometric.BiometricPrompt.ERROR_USER_CANCELED &&
                     errorCode != androidx.biometric.BiometricPrompt.ERROR_CANCELED
                 ) {
-                    biometricStatusMessage = errString.toString().ifBlank {
+                    val readable = errString.toString().ifBlank {
                         "Fingerprint verification unavailable. Use your 4-digit PIN instead."
                     }
+                    val msg = if (errorCode > 0) "Fingerprint error ($errorCode): $readable" else readable
+                    biometricStatusMessage = msg
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 }
             },
             onFailed = {
@@ -798,9 +833,11 @@ fun TransferConfirmationBottomSheet(
         )
     }
 
-    LaunchedEffect(useFingerprintFlow) {
-        if (useFingerprintFlow) {
-            launchFingerprintPrompt()
+    LaunchedEffect(autoLaunchFingerprintFlow) {
+        if (autoLaunchFingerprintFlow) {
+            lifecycleOwner.lifecycle.whenResumed {
+                launchFingerprintPrompt()
+            }
         }
     }
 
@@ -889,7 +926,7 @@ fun TransferConfirmationBottomSheet(
 
             Spacer(modifier = Modifier.height(22.dp))
 
-            if (useFingerprintFlow) {
+            if (showFingerprintFlow) {
                 Button(
                     onClick = ::launchFingerprintPrompt,
                     colors = ButtonDefaults.buttonColors(containerColor = NeonEmerald),

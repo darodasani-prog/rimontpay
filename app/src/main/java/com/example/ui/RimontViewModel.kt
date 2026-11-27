@@ -472,6 +472,10 @@ class RimontViewModel @JvmOverloads constructor(
         _lockScreenError.value = null
     }
 
+    fun reportLockScreenError(message: String) {
+        _lockScreenError.value = message
+    }
+
     /**
      * Unlocks the Quick Re-Login screen after a verified Android BiometricPrompt check,
      * requiring a valid active or refreshable Supabase session.
@@ -2168,6 +2172,9 @@ class RimontViewModel @JvmOverloads constructor(
                         )
                     },
                     onFailure = { error ->
+                        viewModelScope.launch {
+                            supabaseLedgerRepository.syncAccountFromCloud(session)
+                        }
                         _transactionStatus.value = TransactionStatus.Error(
                             error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName
                         )

@@ -40,7 +40,7 @@ import com.example.data.UserProfile
 import com.example.security.BiometricHardwareStatus
 import com.example.security.BiometricHelper
 import com.example.security.PasskeyHelper
-import com.example.security.PasskeyHelper.findActivity
+import com.example.security.findFragmentActivity
 import com.example.ui.PasskeyRegistrationState
 import com.example.ui.RimontViewModel
 import com.example.ui.theme.*
@@ -63,7 +63,7 @@ fun ProfileScreen(
     val hasTransactionPin by viewModel.hasTransactionPin.collectAsState()
     val fingerprintLoginEnabled by viewModel.fingerprintLoginEnabled.collectAsState()
     val fingerprintTransferEnabled by viewModel.fingerprintTransferEnabled.collectAsState()
-    val fragmentActivity = remember(context) { context.findActivity() as? FragmentActivity }
+    val fragmentActivity = remember(context) { context.findFragmentActivity() }
 
     LaunchedEffect(passkeyRegistrationState) {
         when (val state = passkeyRegistrationState) {
@@ -84,18 +84,23 @@ fun ProfileScreen(
     var showChangePinSheet by remember { mutableStateOf(false) }
     var showCreatePinSheet by remember { mutableStateOf(false) }
     var securityBannerMessage by remember { mutableStateOf<String?>(null) }
+    var securityErrorMessage by remember { mutableStateOf<String?>(null) }
     var showBiometricEnrollDialog by remember { mutableStateOf(false) }
     var biometricUnavailableReason by remember { mutableStateOf("") }
     var biometricAllowOpenSettings by remember { mutableStateOf(false) }
 
     fun verifyFingerprintThenSave(onVerified: () -> Unit) {
-        when (BiometricHelper.checkStrongBiometricStatus(context)) {
+        securityErrorMessage = null
+        when (BiometricHelper.checkBiometricStatus(context)) {
             BiometricHardwareStatus.AVAILABLE -> {
-                val host = fragmentActivity
+                val host = fragmentActivity ?: context.findFragmentActivity()
                 if (host == null) {
-                    biometricUnavailableReason = "Unable to access biometric authentication prompt in this screen."
+                    val msg = "Unable to open fingerprint prompt: host screen is not a FragmentActivity (${context::class.java.simpleName})."
+                    securityErrorMessage = msg
+                    biometricUnavailableReason = msg
                     biometricAllowOpenSettings = false
                     showBiometricEnrollDialog = true
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                     return
                 }
                 BiometricHelper.showStrongBiometricPrompt(
@@ -103,13 +108,19 @@ fun ProfileScreen(
                     title = "Verify Fingerprint",
                     subtitle = "Scan your fingerprint to activate biometric security on RimontPay",
                     negativeButtonText = "Cancel",
-                    onSuccess = { onVerified() },
+                    onSuccess = {
+                        securityErrorMessage = null
+                        onVerified()
+                    },
                     onError = { errorCode, err ->
                         val isCancel = errorCode == androidx.biometric.BiometricPrompt.ERROR_USER_CANCELED ||
                             errorCode == androidx.biometric.BiometricPrompt.ERROR_CANCELED ||
                             errorCode == androidx.biometric.BiometricPrompt.ERROR_NEGATIVE_BUTTON
                         if (!isCancel) {
-                            Toast.makeText(context, err.toString(), Toast.LENGTH_SHORT).show()
+                            val readable = err.toString().ifBlank { "Biometric prompt failed." }
+                            val msg = if (errorCode > 0) "Fingerprint error ($errorCode): $readable" else readable
+                            securityErrorMessage = msg
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                         }
                     },
                     onFailed = {
@@ -122,18 +133,23 @@ fun ProfileScreen(
                 )
             }
             BiometricHardwareStatus.NONE_ENROLLED -> {
-                biometricUnavailableReason =
-                    "No fingerprint is enrolled on this device yet. Please enroll a fingerprint in Android Settings first."
+                val msg = "No fingerprint is enrolled on this device yet. Please enroll a fingerprint in Android Settings first."
+                securityErrorMessage = msg
+                biometricUnavailableReason = msg
                 biometricAllowOpenSettings = true
                 showBiometricEnrollDialog = true
             }
             BiometricHardwareStatus.HARDWARE_UNAVAILABLE -> {
-                biometricUnavailableReason = "Fingerprint hardware is currently unavailable on this device."
+                val msg = "Fingerprint hardware is currently unavailable on this device."
+                securityErrorMessage = msg
+                biometricUnavailableReason = msg
                 biometricAllowOpenSettings = false
                 showBiometricEnrollDialog = true
             }
             BiometricHardwareStatus.UNSUPPORTED -> {
-                biometricUnavailableReason = "Strong fingerprint authentication is not supported on this device."
+                val msg = "Fingerprint authentication is not supported on this device."
+                securityErrorMessage = msg
+                biometricUnavailableReason = msg
                 biometricAllowOpenSettings = false
                 showBiometricEnrollDialog = true
             }
@@ -293,6 +309,53 @@ fun ProfileScreen(
                 item {
                     Text("Security Preferences", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     Spacer(modifier = Modifier.height(8.dp))
+
+                    AnimatedVisibility(visible = !securityErrorMessage.isNullOrBlank()) {
+                        Card(
+                            shape = RoundedCornerShape(14.dp),
+                            colors = CardDefaults.cardColors(containerColor = VividCrimson.copy(alpha = 0.14f)),
+                            border = BorderStroke(1.dp, VividCrimson.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                                .testTag("security_settings_error_banner")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                    Icon(
+                                        imageVector = Icons.Default.Warning,
+                                        contentDescription = "Security error",
+                                        tint = VividCrimson,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = securityErrorMessage.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color.White
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { securityErrorMessage = null },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Dismiss error",
+                                        tint = Color.White.copy(alpha = 0.7f),
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     AnimatedVisibility(visible = !securityBannerMessage.isNullOrBlank()) {
                         Card(
