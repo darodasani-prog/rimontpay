@@ -811,7 +811,7 @@ fun TransferScreen(
                                                             color = VividCrimson
                                                         )
                                                         else -> Text(
-                                                            "Available balance: ₦${String.format(Locale.US, "%,.2f", availableBalance)} • Fee: ₦10 (≤₦5k) / ₦25 (>₦5k)",
+                                                            "Available balance: ₦${String.format(Locale.US, "%,.2f", availableBalance)} • Fee: Flat ₦15.00",
                                                             color = Color.White.copy(alpha = 0.55f)
                                                         )
                                                     }

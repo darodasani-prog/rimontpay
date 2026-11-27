@@ -287,8 +287,8 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // Fee schedule: ₦10.00 for transfers <= ₦5,000, else ₦25.00
-    const transferFee = amount <= 5000 ? 10.00 : 25.00;
+    // Flat external bank transfer fee across all transfer amounts
+    const transferFee = 15.00;
     const totalDebit = Number((amount + transferFee).toFixed(2));
     const generatedRef = "RP-BK-" + crypto.randomUUID().replace(/-/g, "").substring(0, 12).toUpperCase();
 

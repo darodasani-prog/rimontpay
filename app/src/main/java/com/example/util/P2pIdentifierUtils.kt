@@ -202,11 +202,10 @@ object P2pIdentifierUtils {
 
     /**
      * Authoritative external Nigerian bank transfer fee schedule matching `transfer-to-bank`:
-     * - ₦10.00 for transfers <= ₦5,000.00
-     * - ₦25.00 for transfers > ₦5,000.00
+     * - Flat ₦15.00 across all transfer amounts (>= ₦100.00)
      */
     fun calculateBankTransferFee(amountNgn: Double): Double {
         if (amountNgn.isNaN() || amountNgn.isInfinite() || amountNgn < 100.0) return 0.0
-        return if (amountNgn <= 5000.0) 10.0 else 25.0
+        return 15.0
     }
 }
