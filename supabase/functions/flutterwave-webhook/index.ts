@@ -172,6 +172,82 @@ function parsePositiveAmount(value: unknown): number {
   return Number(num.toFixed(2));
 }
 
+function formatNgnAmount(value: number): string {
+  return value.toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  });
+}
+
+function computeNetSettlement(verifiedObj: Record<string, unknown>): {
+  chargedAmount: number;
+  settledAmount: number;
+  feeAmount: number;
+} {
+  const rawCharged =
+    parsePositiveAmount(verifiedObj.charged_amount) ||
+    parsePositiveAmount(verifiedObj.amount);
+  const explicitSettled =
+    parsePositiveAmount(verifiedObj.amount_settled) ||
+    parsePositiveAmount(verifiedObj.settled_amount);
+  const chargedAmount = rawCharged || explicitSettled;
+
+  // 1. Prefer Flutterwave's exact net amount_settled / settled_amount whenever it is strictly less than chargedAmount
+  if (explicitSettled > 0 && chargedAmount > 0 && explicitSettled < chargedAmount) {
+    return {
+      chargedAmount,
+      settledAmount: explicitSettled,
+      feeAmount: Number((chargedAmount - explicitSettled).toFixed(2)),
+    };
+  }
+
+  // 2. Otherwise extract gateway fees (fee / app_fee / merchant_fee / fees[] + vat / tax) and deduct from chargedAmount
+  const combinedAppMerchantFee = Number(
+    (
+      parsePositiveAmount(verifiedObj.app_fee) +
+      parsePositiveAmount(verifiedObj.merchant_fee)
+    ).toFixed(2),
+  );
+
+  let feesArraySum = 0;
+  if (Array.isArray(verifiedObj.fees)) {
+    for (const item of verifiedObj.fees) {
+      if (item && typeof item === "object") {
+        feesArraySum = Number(
+          (feesArraySum + parsePositiveAmount((item as Record<string, unknown>).amount)).toFixed(2),
+        );
+      }
+    }
+  }
+
+  const baseFee =
+    parsePositiveAmount(verifiedObj.fee) ||
+    combinedAppMerchantFee ||
+    feesArraySum;
+  const vatAndTax = Number(
+    (
+      parsePositiveAmount(verifiedObj.vat) +
+      parsePositiveAmount(verifiedObj.tax)
+    ).toFixed(2),
+  );
+  const totalFee = Number((baseFee + vatAndTax).toFixed(2));
+
+  if (chargedAmount > 0 && totalFee > 0 && totalFee < chargedAmount) {
+    return {
+      chargedAmount,
+      settledAmount: Number((chargedAmount - totalFee).toFixed(2)),
+      feeAmount: totalFee,
+    };
+  }
+
+  const settledAmount = explicitSettled > 0 ? explicitSettled : chargedAmount;
+  return {
+    chargedAmount,
+    settledAmount,
+    feeAmount: 0,
+  };
+}
+
 function pickFirstString(...candidates: unknown[]): string {
   for (const candidate of candidates) {
     if (typeof candidate === "string" && candidate.trim().length > 0) {
@@ -238,16 +314,7 @@ async function verifyDepositWithFlutterwave(
 
     const status = pickFirstString(verifiedObj.status, parsed?.status).toLowerCase();
     const currency = pickFirstString(verifiedObj.currency).toUpperCase();
-    const settledAmount =
-      parsePositiveAmount(verifiedObj.amount_settled) ||
-      parsePositiveAmount(verifiedObj.settled_amount) ||
-      parsePositiveAmount(verifiedObj.amount);
-    const chargedAmount =
-      parsePositiveAmount(verifiedObj.charged_amount) ||
-      parsePositiveAmount(verifiedObj.amount) ||
-      settledAmount;
-    const feeAmount =
-      parsePositiveAmount(verifiedObj.app_fee) + parsePositiveAmount(verifiedObj.merchant_fee);
+    const { chargedAmount, settledAmount, feeAmount } = computeNetSettlement(verifiedObj);
 
     return {
       verified: true,
@@ -256,7 +323,7 @@ async function verifyDepositWithFlutterwave(
       currency,
       settledAmount,
       chargedAmount,
-      feeAmount: Number(feeAmount.toFixed(2)),
+      feeAmount,
       txRef: pickFirstString(verifiedObj.tx_ref, verifiedObj.reference),
       virtualAccountId: pickFirstString(
         metaObj?.virtual_account_id,
@@ -321,17 +388,7 @@ async function verifyDepositWithFlutterwave(
 
     const status = pickFirstString(verifiedObj.status, parsed?.status).toLowerCase();
     const currency = pickFirstString(verifiedObj.currency).toUpperCase();
-    const settledAmount =
-      parsePositiveAmount(verifiedObj.amount_settled) ||
-      parsePositiveAmount(verifiedObj.settled_amount) ||
-      parsePositiveAmount(verifiedObj.amount);
-    const chargedAmount =
-      parsePositiveAmount(verifiedObj.charged_amount) ||
-      parsePositiveAmount(verifiedObj.amount) ||
-      settledAmount;
-    const feeAmount =
-      parsePositiveAmount(verifiedObj.fee) ||
-      parsePositiveAmount(verifiedObj.app_fee);
+    const { chargedAmount, settledAmount, feeAmount } = computeNetSettlement(verifiedObj);
 
     return {
       verified: true,
@@ -340,7 +397,7 @@ async function verifyDepositWithFlutterwave(
       currency,
       settledAmount,
       chargedAmount,
-      feeAmount: Number(feeAmount.toFixed(2)),
+      feeAmount,
       txRef: pickFirstString(verifiedObj.reference, verifiedObj.tx_ref),
       virtualAccountId: pickFirstString(
         verifiedObj.virtual_account_id,
@@ -724,12 +781,17 @@ async function handleIncomingDeposit(
     });
   }
 
-  const creditAmount = verifiedDeposit.settledAmount;
+  const grossAmount = verifiedDeposit.chargedAmount > 0
+    ? verifiedDeposit.chargedAmount
+    : verifiedDeposit.settledAmount;
+  const gatewayFee = verifiedDeposit.feeAmount;
+  const netCredited = verifiedDeposit.settledAmount;
+  const creditAmount = netCredited;
   if (!Number.isFinite(creditAmount) || creditAmount <= 0) {
     return jsonResponse(400, {
       status: "error",
       flw_tx_id: flwTxId,
-      error: "Verified Flutterwave deposit amount is invalid or zero.",
+      error: "Verified Flutterwave deposit net settled amount is invalid or zero.",
     });
   }
 
@@ -770,6 +832,9 @@ async function handleIncomingDeposit(
       tx_ref: txRef || null,
       journal_id: existingLedgerCredit.journal_id,
       user_id: existingLedgerCredit.user_id,
+      gross_amount: grossAmount,
+      gateway_fee: gatewayFee,
+      net_credited: Number(existingLedgerCredit.amount ?? creditAmount),
       credited_amount: Number(existingLedgerCredit.amount ?? creditAmount),
       new_available_balance: Number(existingLedgerCredit.balance_after ?? 0),
     });
@@ -850,8 +915,8 @@ async function handleIncomingDeposit(
   }
 
   const nowIso = new Date().toISOString();
-  const narration = accountNumber
-    ? `Wallet Deposit via Bank Transfer (${accountNumber})`
+  const narration = gatewayFee > 0
+    ? `Wallet Deposit (Gross ₦${formatNgnAmount(grossAmount)} • Fee ₦${formatNgnAmount(gatewayFee)})`
     : "Wallet Deposit via Bank Transfer";
 
   // 5. Insert WALLET_FUNDING journal entry first using UNIQUE reference/idempotency_key as concurrency lock
@@ -864,7 +929,7 @@ async function handleIncomingDeposit(
       narration,
       idempotency_key: idempotencyKey,
       initiator_user_id: userId,
-      fee_amount: verifiedDeposit.feeAmount,
+      fee_amount: gatewayFee,
       metadata: {
         source: "flutterwave_webhook",
         event: eventType,
@@ -875,8 +940,11 @@ async function handleIncomingDeposit(
         customer_email: customerEmail || null,
         matched_by: matchedBy,
         verified_via: verifiedDeposit.source,
-        charged_amount: verifiedDeposit.chargedAmount,
-        settled_amount: creditAmount,
+        gross_amount: grossAmount,
+        gateway_fee: gatewayFee,
+        net_credited: netCredited,
+        charged_amount: grossAmount,
+        settled_amount: netCredited,
         credited_at: nowIso,
       },
       created_at: nowIso,
@@ -902,6 +970,9 @@ async function handleIncomingDeposit(
         tx_ref: txRef || null,
         journal_id: existingCredit?.journal_id ?? null,
         user_id: userId,
+        gross_amount: grossAmount,
+        gateway_fee: gatewayFee,
+        net_credited: Number(existingCredit?.amount ?? creditAmount),
         credited_amount: Number(existingCredit?.amount ?? creditAmount),
         new_available_balance: Number(existingCredit?.balance_after ?? 0),
       });
@@ -1009,6 +1080,9 @@ async function handleIncomingDeposit(
             status: "SUCCESSFUL",
             flw_tx_id: flwTxId,
             settled_journal_id: insertedJournal.id,
+            gross_amount: grossAmount,
+            gateway_fee: gatewayFee,
+            net_credited: netCredited,
             settled_amount: creditAmount,
             settled_at: nowIso,
           },
@@ -1026,6 +1100,9 @@ async function handleIncomingDeposit(
     flw_tx_id: flwTxId,
     user_id: userId,
     matched_by: matchedBy,
+    gross_amount: grossAmount,
+    gateway_fee: gatewayFee,
+    net_credited: netCredited,
     credited_amount: creditAmount,
     new_available_balance: newAvailable,
     new_settled_balance: newSettled,

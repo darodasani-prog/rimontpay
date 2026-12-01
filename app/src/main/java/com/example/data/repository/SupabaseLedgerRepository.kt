@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.util.Log
+import androidx.room.withTransaction
 import com.example.data.AccountOwnershipBoundary
 import com.example.data.AppDatabase
 import com.example.data.TransactionItem
@@ -15,7 +16,18 @@ import io.github.jan.supabase.exceptions.RestException
 import io.github.jan.supabase.postgrest.exception.PostgrestRestException
 import io.github.jan.supabase.postgrest.postgrest
 import io.github.jan.supabase.postgrest.query.Columns
+import io.github.jan.supabase.postgrest.query.Order
+import io.github.jan.supabase.postgrest.query.filter.FilterOperator
+import io.github.jan.supabase.realtime.PostgresAction
+import io.github.jan.supabase.realtime.channel
+import io.github.jan.supabase.realtime.postgresChangeFlow
+import io.github.jan.supabase.realtime.realtime
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
@@ -36,6 +48,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.net.URLEncoder
 import java.time.Instant
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 @Serializable
@@ -616,59 +629,8 @@ class SupabaseLedgerRepository(
             )
             walletDao.insertWallet(authoritativeWallet)
 
-            // 3. Fetch authoritative ledger transaction history via SECURITY DEFINER RPC
-            val remoteTxns = try {
-                supabaseClient.postgrest
-                    .rpc(
-                        function = "get_my_transactions",
-                        parameters = buildJsonObject {
-                            put("p_currency", "NGN")
-                            put("p_limit", 50)
-                            put("p_offset", 0)
-                        }
-                    )
-                    .decodeList<LedgerTransactionDto>()
-            } catch (e: Exception) {
-                Log.w("SupabaseLedgerRepo", "Transactions RPC warning: ${e.message}")
-                emptyList()
-            }
-
-            if (remoteTxns.isNotEmpty()) {
-                val mappedItems = remoteTxns.map { dto ->
-                    val parsedEpoch = try {
-                        Instant.parse(dto.createdAt).toEpochMilli()
-                    } catch (_: Exception) {
-                        System.currentTimeMillis()
-                    }
-                    val mappedType = when (dto.operation) {
-                        "EXTERNAL_SETTLEMENT_CREDIT" -> "FUND_WALLET"
-                        "INTERNAL_TRANSFER" -> "TRANSFER"
-                        "BILL_PAYMENT" -> when {
-                            dto.narration.contains("electric", ignoreCase = true) -> "ELECTRICITY"
-                            dto.narration.contains("dstv", ignoreCase = true) ||
-                                dto.narration.contains("gotv", ignoreCase = true) ||
-                                dto.narration.contains("startimes", ignoreCase = true) ||
-                                dto.narration.contains("showmax", ignoreCase = true) -> "CABLE"
-                            dto.narration.contains("-data", ignoreCase = true) ||
-                                dto.narration.contains("data", ignoreCase = true) -> "DATA"
-                            else -> "AIRTIME"
-                        }
-                        else -> if (dto.direction == "CREDIT") "FUND_WALLET" else "TRANSFER"
-                    }
-                    TransactionItem(
-                        id = dto.journalEntryId,
-                        userId = verifiedUserId,
-                        type = mappedType,
-                        amount = dto.amount,
-                        title = dto.narration.ifBlank { dto.operation },
-                        description = if (dto.isReversal) "Reversal • ${dto.narration}" else dto.narration,
-                        timestamp = parsedEpoch,
-                        status = "SUCCESS",
-                        reference = dto.externalReference ?: dto.journalEntryId.take(12).uppercase()
-                    )
-                }
-                transactionDao.insertTransactions(mappedItems)
-            }
+            // 3. Fetch authoritative ledger transaction history from direct ledger_entries + get_my_transactions RPC
+            syncLedgerTransactionsFromCloud(verifiedUserId)
 
             val hasPin = remoteProfile?.hasTransactionPin ?: false
             Log.i(
@@ -686,6 +648,371 @@ class SupabaseLedgerRepository(
             Log.e("SupabaseLedgerRepo", "Authoritative ledger sync failed: ${e.message}", e)
             Result.failure(e)
         }
+    }
+
+    /**
+     * Subscribes to Supabase Realtime PostgreSQL changes on `wallet_accounts` and `ledger_entries`
+     * scoped strictly to the authenticated user's `user_id`.
+     */
+    fun observeWalletAndLedgerRealtime(userId: String): Flow<String> = channelFlow {
+        val verifiedUserId = AccountOwnershipBoundary.validateUserId(userId, userId)
+        val channelId = "rimont_wallet_ledger_$verifiedUserId"
+        val realtimeChannel = supabaseClient.realtime.channel(channelId)
+
+        val walletChanges = realtimeChannel.postgresChangeFlow<PostgresAction>(schema = "public") {
+            table = "wallet_accounts"
+            filter("user_id", FilterOperator.EQ, verifiedUserId)
+        }
+        val ledgerChanges = realtimeChannel.postgresChangeFlow<PostgresAction>(schema = "public") {
+            table = "ledger_entries"
+            filter("user_id", FilterOperator.EQ, verifiedUserId)
+        }
+
+        val walletJob = launch {
+            walletChanges.collect {
+                trySend("wallet_accounts")
+            }
+        }
+        val ledgerJob = launch {
+            ledgerChanges.collect {
+                trySend("ledger_entries")
+            }
+        }
+
+        try {
+            supabaseClient.realtime.connect()
+            realtimeChannel.subscribe()
+            awaitClose {
+                walletJob.cancel()
+                ledgerJob.cancel()
+            }
+        } finally {
+            walletJob.cancel()
+            ledgerJob.cancel()
+            withContext(NonCancellable) {
+                try {
+                    realtimeChannel.unsubscribe()
+                } catch (_: Exception) {
+                }
+                try {
+                    supabaseClient.realtime.removeChannel(realtimeChannel)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    private suspend fun syncLedgerTransactionsFromCloud(verifiedUserId: String) {
+        var ledgerReadSucceeded = false
+
+        val directRows = try {
+            val rows = supabaseClient.postgrest["ledger_entries"]
+                .select(
+                    columns = Columns.list(
+                        "id",
+                        "journal_id",
+                        "direction",
+                        "amount",
+                        "balance_after",
+                        "currency",
+                        "narration",
+                        "reference",
+                        "created_at",
+                        "journal_entries(operation, fee_amount, metadata, reference)"
+                    )
+                ) {
+                    filter {
+                        eq("user_id", verifiedUserId)
+                        eq("currency", "NGN")
+                    }
+                    order("created_at", Order.DESCENDING)
+                    limit(50)
+                }
+                .decodeList<JsonObject>()
+            ledgerReadSucceeded = true
+            rows
+        } catch (embedErr: Exception) {
+            Log.w("SupabaseLedgerRepo", "Direct ledger_entries join query warning: ${embedErr.message}")
+            try {
+                val rows = supabaseClient.postgrest["ledger_entries"]
+                    .select(
+                        columns = Columns.list(
+                            "id",
+                            "journal_id",
+                            "direction",
+                            "amount",
+                            "balance_after",
+                            "currency",
+                            "narration",
+                            "reference",
+                            "created_at"
+                        )
+                    ) {
+                        filter {
+                            eq("user_id", verifiedUserId)
+                            eq("currency", "NGN")
+                        }
+                        order("created_at", Order.DESCENDING)
+                        limit(50)
+                    }
+                    .decodeList<JsonObject>()
+                ledgerReadSucceeded = true
+                rows
+            } catch (directErr: Exception) {
+                Log.w("SupabaseLedgerRepo", "Direct ledger_entries query warning: ${directErr.message}")
+                emptyList()
+            }
+        }
+
+        val rpcTxns = try {
+            val rows = supabaseClient.postgrest
+                .rpc(
+                    function = "get_my_transactions",
+                    parameters = buildJsonObject {
+                        put("p_currency", "NGN")
+                        put("p_limit", 50)
+                        put("p_offset", 0)
+                    }
+                )
+                .decodeList<LedgerTransactionDto>()
+            ledgerReadSucceeded = true
+            rows
+        } catch (e: Exception) {
+            Log.w("SupabaseLedgerRepo", "Transactions RPC warning: ${e.message}")
+            emptyList()
+        }
+
+        val rpcByKey = rpcTxns.associateBy { "${it.journalEntryId}|${it.direction.uppercase(Locale.US)}" }
+        val rpcByJournal = rpcTxns.associateBy { it.journalEntryId }
+        val seenKeys = mutableSetOf<String>()
+        val mappedItems = mutableListOf<TransactionItem>()
+
+        for (obj in directRows) {
+            val rowId = (obj["id"] as? JsonPrimitive)?.content.orEmpty()
+            val journalId = (obj["journal_id"] as? JsonPrimitive)?.content.orEmpty()
+            val direction = ((obj["direction"] as? JsonPrimitive)?.content ?: "DEBIT").uppercase(Locale.US)
+            val amount = (obj["amount"] as? JsonPrimitive)?.doubleOrNull ?: 0.0
+            val balanceAfter = (obj["balance_after"] as? JsonPrimitive)?.doubleOrNull
+            val narration = (obj["narration"] as? JsonPrimitive)?.content.orEmpty()
+            val rowRef = (obj["reference"] as? JsonPrimitive)?.content.orEmpty()
+            val createdAt = (obj["created_at"] as? JsonPrimitive)?.content.orEmpty()
+
+            val journalObj = obj["journal_entries"] as? JsonObject
+            val metadataObj = journalObj?.get("metadata") as? JsonObject
+            val rpcMatch = rpcByKey["$journalId|$direction"] ?: rpcByJournal[journalId]
+
+            val operation = (journalObj?.get("operation") as? JsonPrimitive)?.content
+                ?.takeIf { it.isNotBlank() }
+                ?: rpcMatch?.operation.orEmpty()
+            val externalRef = rowRef.ifBlank {
+                (journalObj?.get("reference") as? JsonPrimitive)?.content.orEmpty()
+                    .ifBlank { rpcMatch?.externalReference.orEmpty() }
+            }
+            val isReversal = rpcMatch?.isReversal == true ||
+                narration.startsWith("REFUND:", ignoreCase = true) ||
+                externalRef.endsWith("-REV", ignoreCase = true)
+
+            val item = buildLedgerTransactionItem(
+                id = rowId.ifBlank { "${journalId}_${direction}" },
+                userId = verifiedUserId,
+                journalId = journalId,
+                direction = direction,
+                amount = amount,
+                balanceAfter = balanceAfter,
+                narration = narration.ifBlank { rpcMatch?.narration.orEmpty() },
+                externalReference = externalRef.ifBlank { null },
+                operation = operation,
+                isReversal = isReversal,
+                journalFeeAmount = (journalObj?.get("fee_amount") as? JsonPrimitive)?.doubleOrNull,
+                metadata = metadataObj,
+                createdAt = createdAt.ifBlank { rpcMatch?.createdAt.orEmpty() }
+            )
+            mappedItems.add(item)
+            if (journalId.isNotBlank()) {
+                seenKeys.add("$journalId|$direction")
+            }
+        }
+
+        for (dto in rpcTxns) {
+            val dir = dto.direction.uppercase(Locale.US)
+            val key = "${dto.journalEntryId}|$dir"
+            if (key in seenKeys) continue
+            seenKeys.add(key)
+
+            mappedItems.add(
+                buildLedgerTransactionItem(
+                    id = "${dto.journalEntryId}_${dir}",
+                    userId = verifiedUserId,
+                    journalId = dto.journalEntryId,
+                    direction = dir,
+                    amount = dto.amount,
+                    balanceAfter = null,
+                    narration = dto.narration,
+                    externalReference = dto.externalReference,
+                    operation = dto.operation,
+                    isReversal = dto.isReversal,
+                    journalFeeAmount = null,
+                    metadata = null,
+                    createdAt = dto.createdAt
+                )
+            )
+        }
+
+        if (ledgerReadSucceeded) {
+            database.withTransaction {
+                transactionDao.deleteAllTransactions(verifiedUserId)
+                if (mappedItems.isNotEmpty()) {
+                    transactionDao.insertTransactions(mappedItems)
+                }
+            }
+        }
+    }
+
+    private fun buildLedgerTransactionItem(
+        id: String,
+        userId: String,
+        journalId: String,
+        direction: String,
+        amount: Double,
+        balanceAfter: Double?,
+        narration: String,
+        externalReference: String?,
+        operation: String,
+        isReversal: Boolean,
+        journalFeeAmount: Double?,
+        metadata: JsonObject?,
+        createdAt: String
+    ): TransactionItem {
+        val parsedEpoch = try {
+            Instant.parse(createdAt).toEpochMilli()
+        } catch (_: Exception) {
+            System.currentTimeMillis()
+        }
+
+        val normalizedOp = operation.uppercase(Locale.US)
+        val refUpper = externalReference.orEmpty().uppercase(Locale.US)
+        val metaBillType = (metadata?.get("bill_type") as? JsonPrimitive)?.content.orEmpty()
+        val metaStatus = (metadata?.get("status") as? JsonPrimitive)?.content.orEmpty().uppercase(Locale.US)
+        val metaToken = (metadata?.get("token") as? JsonPrimitive)?.content?.takeIf { it.isNotBlank() }
+            ?: (metadata?.get("purchased_code") as? JsonPrimitive)?.content
+                ?.replace(Regex("^token\\s*:\\s*", RegexOption.IGNORE_CASE), "")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+
+        val isDeposit = direction == "CREDIT" && !isReversal && (
+            normalizedOp == "WALLET_FUNDING" ||
+                normalizedOp == "EXTERNAL_SETTLEMENT_CREDIT" ||
+                refUpper.startsWith("FLW-DEP-") ||
+                refUpper.startsWith("RP-FLD-") ||
+                refUpper.startsWith("RP-SEED-") ||
+                narration.contains("Wallet Deposit", ignoreCase = true) ||
+                narration.contains("Wallet Balance Synchronization", ignoreCase = true)
+            )
+
+        val mappedType = when {
+            isReversal || narration.startsWith("REFUND:", ignoreCase = true) -> "REFUND"
+            isDeposit -> "FUND_WALLET"
+            normalizedOp == "INTERNAL_TRANSFER" ||
+                normalizedOp == "P2P_TRANSFER" ||
+                normalizedOp == "BANK_TRANSFER" ||
+                normalizedOp == "EXTERNAL_TRANSFER" -> "TRANSFER"
+            normalizedOp == "BILL_PAYMENT" ||
+                refUpper.startsWith("RP-ELC-") ||
+                refUpper.startsWith("RP-CAB-") ||
+                refUpper.startsWith("RP-DAT-") ||
+                refUpper.startsWith("RP-ART-") -> when {
+                metaBillType.equals("ELECTRICITY", ignoreCase = true) ||
+                    narration.contains("electric", ignoreCase = true) ||
+                    refUpper.startsWith("RP-ELC-") -> "ELECTRICITY"
+                metaBillType.equals("CABLE", ignoreCase = true) ||
+                    narration.contains("dstv", ignoreCase = true) ||
+                    narration.contains("gotv", ignoreCase = true) ||
+                    narration.contains("startimes", ignoreCase = true) ||
+                    narration.contains("showmax", ignoreCase = true) ||
+                    refUpper.startsWith("RP-CAB-") -> "CABLE"
+                metaBillType.equals("DATA", ignoreCase = true) ||
+                    narration.contains("-data", ignoreCase = true) ||
+                    narration.contains("data", ignoreCase = true) ||
+                    refUpper.startsWith("RP-DAT-") -> "DATA"
+                else -> "AIRTIME"
+            }
+            direction == "CREDIT" -> "FUND_WALLET"
+            else -> "TRANSFER"
+        }
+
+        val resolvedStatus = when {
+            metaStatus == "FAILED_REFUNDED" || metaStatus == "FAILED" -> "FAILED"
+            metaStatus == "PENDING" -> "PENDING"
+            metaStatus == "SUCCESSFUL" || metaStatus == "SUCCEEDED" || metaStatus == "COMPLETED" || metaStatus == "SUCCESS" -> "SUCCESS"
+            narration.startsWith("PENDING:", ignoreCase = true) -> "PENDING"
+            narration.startsWith("FAILED:", ignoreCase = true) -> "FAILED"
+            else -> "SUCCESS"
+        }
+
+        // Extract gross, gateway fee, and net credited from metadata or narration
+        val parsedFromNarration = parseDepositBreakdownFromText(narration)
+        val metaGross = (metadata?.get("gross_amount") as? JsonPrimitive)?.doubleOrNull
+            ?: (metadata?.get("charged_amount") as? JsonPrimitive)?.doubleOrNull
+        val metaFee = (metadata?.get("gateway_fee") as? JsonPrimitive)?.doubleOrNull
+            ?: journalFeeAmount?.takeIf { isDeposit && it > 0.0 }
+        val metaNet = (metadata?.get("net_credited") as? JsonPrimitive)?.doubleOrNull
+            ?: (metadata?.get("settled_amount") as? JsonPrimitive)?.doubleOrNull
+
+        val depositGross = metaGross ?: parsedFromNarration?.first ?: if (isDeposit) amount else null
+        val depositFee = metaFee ?: parsedFromNarration?.second ?: if (isDeposit) 0.0 else null
+        val depositNet = metaNet ?: if (isDeposit) amount else null
+
+        val cleanTitle = when {
+            isReversal -> narration.ifBlank { "Wallet Refund" }
+            isDeposit && (depositFee ?: 0.0) > 0.0 -> "Wallet Deposit"
+            isDeposit -> narration.ifBlank { "Wallet Deposit via Bank Transfer" }
+            narration.isNotBlank() -> narration
+            else -> operation.ifBlank { mappedType }
+        }
+
+        val cleanDescription = when {
+            isReversal -> if (narration.startsWith("REFUND:", ignoreCase = true)) {
+                narration
+            } else {
+                "Reversal • $narration"
+            }
+            isDeposit && depositGross != null && depositNet != null -> buildString {
+                append("Gross: ₦${String.format(Locale.US, "%,.2f", depositGross)}")
+                append(" • Gateway Fee: ₦${String.format(Locale.US, "%,.2f", depositFee ?: 0.0)}")
+                append(" • Net Credited: ₦${String.format(Locale.US, "%,.2f", depositNet)}")
+                if (balanceAfter != null) {
+                    append(" • Bal: ₦${String.format(Locale.US, "%,.2f", balanceAfter)}")
+                }
+            }
+            else -> buildString {
+                append(narration.ifBlank { mappedType })
+                if (balanceAfter != null && !narration.contains("Bal:", ignoreCase = true)) {
+                    append(" • Bal: ₦${String.format(Locale.US, "%,.2f", balanceAfter)}")
+                }
+            }
+        }
+
+        return TransactionItem(
+            id = id,
+            userId = userId,
+            type = mappedType,
+            amount = amount,
+            title = cleanTitle,
+            description = cleanDescription,
+            timestamp = parsedEpoch,
+            status = resolvedStatus,
+            reference = externalReference?.takeIf { it.isNotBlank() }
+                ?: journalId.take(12).uppercase(Locale.US),
+            token = metaToken
+        )
+    }
+
+    private fun parseDepositBreakdownFromText(text: String): Pair<Double, Double>? {
+        val regex = Regex("""Gross\s*₦([\d,]+(?:\.\d{1,2})?)\s*[•|]\s*(?:Gateway\s*)?Fee\s*₦([\d,]+(?:\.\d{1,2})?)""", RegexOption.IGNORE_CASE)
+        val match = regex.find(text) ?: return null
+        val gross = match.groupValues[1].replace(",", "").toDoubleOrNull() ?: return null
+        val fee = match.groupValues[2].replace(",", "").toDoubleOrNull() ?: return null
+        return Pair(gross, fee)
     }
 
     suspend fun lookupTransferRecipient(recipientPhone: String): Result<TransferRecipientDto?> =

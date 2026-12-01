@@ -45,6 +45,7 @@ import com.example.security.session.SecurityPreferencesStore
 import com.example.util.NotificationHelper
 import com.example.util.P2pIdentifierUtils
 import io.github.jan.supabase.auth.auth
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -55,8 +56,10 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.UUID
 
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
@@ -292,6 +295,7 @@ class RimontViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             var lastSyncedUserId: String? = null
             var syncJob: kotlinx.coroutines.Job? = null
+            var realtimeSyncJob: kotlinx.coroutines.Job? = null
             authState.collect { state ->
                 val session = (state as? AuthState.Authenticated)?.supabaseSession
                 repository.currentUserId = session?.userId
@@ -352,11 +356,42 @@ class RimontViewModel @JvmOverloads constructor(
                             loadVtuOrders()
                             loadNigerianBanks()
                         }
+                        realtimeSyncJob?.cancel()
+                        realtimeSyncJob = if (RimontSupabaseClient.isPublishableKeyConfigured()) {
+                            launch {
+                                while (isActive) {
+                                    try {
+                                        supabaseLedgerRepository
+                                            .observeWalletAndLedgerRealtime(session.userId)
+                                            .collect { changedTable ->
+                                                Log.d(
+                                                    "RimontViewModel",
+                                                    "Realtime $changedTable change detected; syncing NGN wallet & ledger."
+                                                )
+                                                delay(200L)
+                                                refreshAuthoritativeWallet()
+                                            }
+                                    } catch (e: kotlinx.coroutines.CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        Log.w(
+                                            "RimontViewModel",
+                                            "Realtime wallet/ledger listener disconnected (${e.message}); retrying in 5s."
+                                        )
+                                    }
+                                    delay(5_000L)
+                                }
+                            }
+                        } else {
+                            null
+                        }
                     }
                 } else {
                     lastSyncedUserId = null
                     syncJob?.cancel()
                     syncJob = null
+                    realtimeSyncJob?.cancel()
+                    realtimeSyncJob = null
                     vtuPollingJob?.cancel()
                     vtuPollingJob = null
                     p2pResolveJob?.cancel()
@@ -418,18 +453,31 @@ class RimontViewModel @JvmOverloads constructor(
         _savedAccount.value = updated
     }
 
-    fun refreshAuthoritativeWallet() {
+    private val walletSyncMutex = Mutex()
+
+    fun refreshAuthoritativeWallet(showLoading: Boolean = false) {
         val session = currentSupabaseSession ?: return
         viewModelScope.launch {
-            supabaseLedgerRepository.syncAccountFromCloud(session).onSuccess { summary ->
-                if (summary.rimontAccountNumber.length == 10) {
-                    _rimontAccountNumber.value = summary.rimontAccountNumber
+            if (showLoading) {
+                _isRefreshingBalance.value = true
+            }
+            try {
+                walletSyncMutex.withLock {
+                    supabaseLedgerRepository.syncAccountFromCloud(session).onSuccess { summary ->
+                        if (summary.rimontAccountNumber.length == 10) {
+                            _rimontAccountNumber.value = summary.rimontAccountNumber
+                        }
+                        if (!summary.usernameTag.isNullOrBlank()) {
+                            _usernameTag.value = summary.usernameTag
+                        }
+                    }
+                    loadVtuOrders()
                 }
-                if (!summary.usernameTag.isNullOrBlank()) {
-                    _usernameTag.value = summary.usernameTag
+            } finally {
+                if (showLoading) {
+                    _isRefreshingBalance.value = false
                 }
             }
-            loadVtuOrders()
         }
     }
 
@@ -559,6 +607,7 @@ class RimontViewModel @JvmOverloads constructor(
                         _authState.value = AuthState.Authenticated(supabaseSession = result.session)
                         _isSessionLocked.value = false
                         _lockScreenError.value = null
+                        refreshAuthoritativeWallet()
                     }
                     is SupabaseAuthResult.Error -> {
                         _lockScreenError.value = result.message
@@ -611,6 +660,7 @@ class RimontViewModel @JvmOverloads constructor(
                                         _authState.value = AuthState.Authenticated(supabaseSession = verifyResult.session)
                                         _isSessionLocked.value = false
                                         _lockScreenError.value = null
+                                        refreshAuthoritativeWallet()
                                     }
                                     is SupabaseAuthResult.Error -> {
                                         _lockScreenError.value = verifyResult.message
@@ -1642,7 +1692,18 @@ class RimontViewModel @JvmOverloads constructor(
         viewModelScope.launch {
             _isRefreshingBalance.value = true
             try {
-                val res = supabaseLedgerRepository.syncAccountFromCloud(session)
+                val res = walletSyncMutex.withLock {
+                    supabaseLedgerRepository.syncAccountFromCloud(session)
+                }
+                res.onSuccess { summary ->
+                    if (summary.rimontAccountNumber.length == 10) {
+                        _rimontAccountNumber.value = summary.rimontAccountNumber
+                    }
+                    if (!summary.usernameTag.isNullOrBlank()) {
+                        _usernameTag.value = summary.usernameTag
+                    }
+                }
+                loadVtuOrders()
                 onComplete?.invoke(res.isSuccess)
             } catch (e: Exception) {
                 Log.w("RimontViewModel", "Failed to sync balance after funding: ${e.message}")

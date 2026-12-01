@@ -14,6 +14,8 @@ import io.github.jan.supabase.auth.auth
 import io.github.jan.supabase.createSupabaseClient
 import io.github.jan.supabase.postgrest.Postgrest
 import io.github.jan.supabase.postgrest.postgrest
+import io.github.jan.supabase.realtime.Realtime
+import io.github.jan.supabase.realtime.realtime
 import io.ktor.client.engine.okhttp.OkHttp
 import java.util.concurrent.TimeUnit
 
@@ -145,6 +147,12 @@ object RimontSupabaseClient {
     val postgrest: Postgrest
         get() = client.postgrest
 
+    /**
+     * Accessor for the Realtime plugin.
+     */
+    val realtime: Realtime
+        get() = client.realtime
+
     private fun buildClient(): SupabaseClient {
         val url = getSupabaseUrl()
         val key = getSupabaseAnonKey()
@@ -180,6 +188,8 @@ object RimontSupabaseClient {
             }
 
             install(Postgrest)
+
+            install(Realtime)
         }
     }
 

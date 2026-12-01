@@ -17,8 +17,11 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
@@ -67,6 +70,7 @@ private data class PromoBannerItem(
     val action: PromoBannerAction
 )
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     viewModel: RimontViewModel,
@@ -101,6 +105,21 @@ fun HomeScreen(
     var selectedTransactionForDetails by remember { mutableStateOf<TransactionItem?>(null) }
     var selectedOrderForDetails by remember { mutableStateOf<VtuOrderRecord?>(null) }
     var selectedFeedTab by remember { mutableStateOf("LEDGER") } // "LEDGER" or "VTU"
+
+    // Automatically sync balance and transaction history when returning to HomeScreen
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        viewModel.refreshAuthoritativeWallet()
+    }
+
+    // Also poll softly while the Fund Wallet dialog is open in addition to instant Realtime updates
+    LaunchedEffect(showFundWalletDialog) {
+        if (showFundWalletDialog) {
+            while (true) {
+                delay(10_000L)
+                viewModel.refreshAuthoritativeWallet()
+            }
+        }
+    }
 
     fun openVtuPurchase(productType: String) {
         viewModel.resetVtuCheckoutState()
@@ -197,29 +216,34 @@ fun HomeScreen(
                 onNotificationClick = onNavigateToNotifications
             )
 
-            LazyColumn(
+            PullToRefreshBox(
+                isRefreshing = isRefreshingBalance,
+                onRefresh = { viewModel.refreshBalanceAfterFunding() },
                 modifier = Modifier
-                    .fillMaxSize()
-                    .weight(1f),
-                contentPadding = PaddingValues(bottom = 24.dp)
+                    .fillMaxWidth()
+                    .weight(1f)
             ) {
-                // 1. Live Cloud Wallet Balance Card (NGN + RimontPay Account + Add Money / Send Money)
-                item {
-                    BalanceCard(
-                        balance = wallet?.balance ?: 0.0,
-                        currency = wallet?.currency?.takeIf { it.isNotBlank() } ?: "₦",
-                        ledgerStatus = wallet?.ledgerStatus ?: "ACTIVE",
-                        rimontAccountNumber = effectiveAccountNumber,
-                        usernameTag = usernameTagState,
-                        showBalance = showBalance,
-                        isRefreshing = isRefreshingBalance,
-                        onToggleVisibility = { viewModel.toggleShowBalance() },
-                        onRefreshBalance = { viewModel.refreshAuthoritativeWallet() },
-                        onClaimTagClick = { showClaimUsernameDialog = true },
-                        onAddMoneyClick = { openFundWallet() },
-                        onSendMoneyClick = onNavigateToTransfer
-                    )
-                }
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(bottom = 24.dp)
+                ) {
+                    // 1. Live Cloud Wallet Balance Card (NGN + RimontPay Account + Add Money / Send Money)
+                    item {
+                        BalanceCard(
+                            balance = wallet?.balance ?: 0.0,
+                            currency = wallet?.currency?.takeIf { it.isNotBlank() } ?: "₦",
+                            ledgerStatus = wallet?.ledgerStatus ?: "ACTIVE",
+                            rimontAccountNumber = effectiveAccountNumber,
+                            usernameTag = usernameTagState,
+                            showBalance = showBalance,
+                            isRefreshing = isRefreshingBalance,
+                            onToggleVisibility = { viewModel.toggleShowBalance() },
+                            onRefreshBalance = { viewModel.refreshAuthoritativeWallet(showLoading = true) },
+                            onClaimTagClick = { showClaimUsernameDialog = true },
+                            onAddMoneyClick = { openFundWallet() },
+                            onSendMoneyClick = onNavigateToTransfer
+                        )
+                    }
 
                 // 2. Promotional & Feature Banner Carousel
                 item {
@@ -286,7 +310,7 @@ fun HomeScreen(
                                 )
                             }
                             IconButton(
-                                onClick = { viewModel.refreshAuthoritativeWallet() },
+                                onClick = { viewModel.refreshAuthoritativeWallet(showLoading = true) },
                                 modifier = Modifier
                                     .size(48.dp)
                                     .clip(CircleShape)
@@ -377,6 +401,7 @@ fun HomeScreen(
                         }
                     }
                 }
+            }
             }
         }
     }
@@ -1162,9 +1187,12 @@ private fun TransactionHistoryRow(
     onItemClick: () -> Unit
 ) {
     val isCredit = transaction.type.equals("FUND_WALLET", ignoreCase = true) ||
+        transaction.type.equals("REFUND", ignoreCase = true) ||
         transaction.title.contains("Deposit", ignoreCase = true) ||
         transaction.title.contains("Credit", ignoreCase = true) ||
-        transaction.title.contains("Received", ignoreCase = true)
+        transaction.title.contains("Received", ignoreCase = true) ||
+        transaction.title.contains("Transfer from", ignoreCase = true) ||
+        transaction.title.contains("REFUND", ignoreCase = true)
 
     val accent = when {
         transaction.status.equals("FAILED", ignoreCase = true) -> VividCrimson
@@ -1174,6 +1202,7 @@ private fun TransactionHistoryRow(
 
     val icon = when (transaction.type.uppercase(Locale.US)) {
         "FUND_WALLET" -> Icons.Default.ArrowDownward
+        "REFUND" -> Icons.Default.Replay
         "AIRTIME" -> Icons.Default.PhoneAndroid
         "DATA" -> Icons.Default.Wifi
         "ELECTRICITY" -> Icons.Default.ElectricBolt
@@ -2142,6 +2171,56 @@ private fun ReferralRewardsDialog(
     )
 }
 
+private data class DepositReceiptBreakdown(
+    val grossDeposit: Double,
+    val gatewayFee: Double,
+    val netCredited: Double
+)
+
+private fun parseDepositReceiptBreakdown(transaction: TransactionItem): DepositReceiptBreakdown? {
+    val isDeposit = transaction.type.equals("FUND_WALLET", ignoreCase = true) ||
+        transaction.title.contains("Deposit", ignoreCase = true) ||
+        transaction.reference.startsWith("FLW-DEP-", ignoreCase = true) ||
+        transaction.reference.startsWith("RP-FLD-", ignoreCase = true)
+    if (!isDeposit) return null
+
+    val fullRegex = Regex(
+        """Gross:\s*₦([\d,]+(?:\.\d{1,2})?)\s*•\s*Gateway Fee:\s*₦([\d,]+(?:\.\d{1,2})?)\s*•\s*Net Credited:\s*₦([\d,]+(?:\.\d{1,2})?)""",
+        RegexOption.IGNORE_CASE
+    )
+    fullRegex.find(transaction.description)?.let { match ->
+        val gross = match.groupValues[1].replace(",", "").toDoubleOrNull()
+        val fee = match.groupValues[2].replace(",", "").toDoubleOrNull()
+        val net = match.groupValues[3].replace(",", "").toDoubleOrNull()
+        if (gross != null && fee != null && net != null) {
+            return DepositReceiptBreakdown(grossDeposit = gross, gatewayFee = fee, netCredited = net)
+        }
+    }
+
+    val narrationRegex = Regex(
+        """Gross\s*₦([\d,]+(?:\.\d{1,2})?)\s*[•|]\s*(?:Gateway\s*)?Fee\s*₦([\d,]+(?:\.\d{1,2})?)""",
+        RegexOption.IGNORE_CASE
+    )
+    val narrationMatch = narrationRegex.find(transaction.title) ?: narrationRegex.find(transaction.description)
+    if (narrationMatch != null) {
+        val gross = narrationMatch.groupValues[1].replace(",", "").toDoubleOrNull()
+        val fee = narrationMatch.groupValues[2].replace(",", "").toDoubleOrNull()
+        if (gross != null && fee != null) {
+            return DepositReceiptBreakdown(
+                grossDeposit = gross,
+                gatewayFee = fee,
+                netCredited = transaction.amount
+            )
+        }
+    }
+
+    return DepositReceiptBreakdown(
+        grossDeposit = transaction.amount,
+        gatewayFee = 0.0,
+        netCredited = transaction.amount
+    )
+}
+
 @Composable
 private fun TransactionReceiptDialog(
     transaction: TransactionItem,
@@ -2150,6 +2229,9 @@ private fun TransactionReceiptDialog(
     val dateFormatter = remember { SimpleDateFormat("MMM dd, yyyy • HH:mm", Locale.US) }
     val formattedDate = remember(transaction.timestamp) {
         if (transaction.timestamp > 0L) dateFormatter.format(Date(transaction.timestamp)) else "N/A"
+    }
+    val depositBreakdown = remember(transaction) {
+        parseDepositReceiptBreakdown(transaction)
     }
 
     AlertDialog(
@@ -2201,8 +2283,60 @@ private fun TransactionReceiptDialog(
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 ReceiptLineItem("Title", transaction.title.ifBlank { transaction.type })
-                ReceiptLineItem("Amount", "₦${String.format(Locale.US, "%,.2f", transaction.amount)}")
-                ReceiptLineItem("Type", transaction.type)
+                if (depositBreakdown != null) {
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = DarkSurfaceVariant),
+                        border = BorderStroke(1.dp, NeonEmerald.copy(alpha = 0.25f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp)
+                            .testTag("deposit_fee_breakdown_card")
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            ReceiptLineItem(
+                                "Gross Deposit",
+                                "₦${String.format(Locale.US, "%,.2f", depositBreakdown.grossDeposit)}"
+                            )
+                            ReceiptLineItem(
+                                "Gateway Fee Deducted",
+                                if (depositBreakdown.gatewayFee > 0.0) {
+                                    "-₦${String.format(Locale.US, "%,.2f", depositBreakdown.gatewayFee)}"
+                                } else {
+                                    "₦0.00"
+                                }
+                            )
+                            HorizontalDivider(
+                                color = Color.White.copy(alpha = 0.1f),
+                                modifier = Modifier.padding(vertical = 4.dp)
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Net Credited",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = NeonEmerald
+                                )
+                                Text(
+                                    text = "₦${String.format(Locale.US, "%,.2f", depositBreakdown.netCredited)}",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    color = NeonEmerald
+                                )
+                            }
+                        }
+                    }
+                    ReceiptLineItem("Type", "Wallet Deposit")
+                } else {
+                    ReceiptLineItem("Amount", "₦${String.format(Locale.US, "%,.2f", transaction.amount)}")
+                    ReceiptLineItem("Type", transaction.type)
+                }
                 ReceiptLineItem("Reference", transaction.reference.ifBlank { transaction.id })
                 ReceiptLineItem("Date", formattedDate)
                 if (transaction.description.isNotBlank()) {
